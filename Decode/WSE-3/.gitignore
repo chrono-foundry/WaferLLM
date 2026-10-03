@@ -1,0 +1,3 @@
+config_sweep_*/
+log_sweep_*/
+results_sweep_*.csv
