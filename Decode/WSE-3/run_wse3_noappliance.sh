@@ -115,15 +115,15 @@ $EXEC cslc --arch=wse3 ./src/layout.csl --fabric-dims="$FABRIC_W","$FABRIC_H" --
 
 if [ "$simulator" == "true" ]; then
     if [ -n "$CSV_OUTPUT" ]; then
-        $cs_python launch_wse3.py --config $CONFIG --simulator --csv-output "${CSV_OUTPUT}"
+        $cs_python launch_wse3_noappliance.py --config $CONFIG --simulator --csv-output "${CSV_OUTPUT}"
     else
-        $cs_python launch_wse3.py --config $CONFIG --simulator
+        $cs_python launch_wse3_noappliance.py --config $CONFIG --simulator
     fi
 else
     if [ -n "$CSV_OUTPUT" ]; then
-        $cs_python launch_wse3.py --config $CONFIG  --csv-output "${CSV_OUTPUT}"
+        $cs_python launch_wse3_noappliance.py --config $CONFIG  --csv-output "${CSV_OUTPUT}"
     else
-        $cs_python launch_wse3.py --config $CONFIG
+        $cs_python launch_wse3_noappliance.py --config $CONFIG
     fi
 fi
 
