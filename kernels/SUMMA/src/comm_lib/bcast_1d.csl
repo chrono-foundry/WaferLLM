@@ -1,0 +1,51 @@
+// 1D runtime broadcast routing helper built on official <tile_config> APIs.
+//
+// Each call updates the position-0 route of a color currently in teardown mode
+// and exits teardown mode last so traffic stays suspended during the rewrite.
+
+const tile_config = @import_module("<tile_config>");
+const color_config = tile_config.color_config;
+const teardown = tile_config.teardown;
+
+// Reconfigures color `c` to broadcast from `root` to every PE along a 1D axis
+// of length P >= 2, then exits teardown mode.
+//
+// Axis conventions:
+//   - X axis: dir_neg = WEST,  dir_pos = EAST
+//   - Y axis: dir_neg = NORTH, dir_pos = SOUTH
+inline fn config_axis_bcast(
+  comptime c: color,
+  comptime dir_neg: direction,
+  comptime dir_pos: direction,
+  coord: u16,
+  root: u16,
+  comptime P: i16,
+) void {
+  @comptime_assert(P >= 2, "1D broadcast requires P >= 2");
+  const last: u16 = @as(u16, P - 1);
+  const addr = color_config.get_color_config_addr(c);
+
+  if (coord == root) {
+    if (coord == 0) {
+      color_config.reset_routes(addr, .{ .rx = RAMP, .tx = dir_pos });
+    } else if (coord == last) {
+      color_config.reset_routes(addr, .{ .rx = RAMP, .tx = dir_neg });
+    } else {
+      color_config.reset_routes(addr, .{ .rx = RAMP, .tx = [2]direction{ dir_neg, dir_pos } });
+    }
+  } else if (coord < root) {
+    if (coord == 0) {
+      color_config.reset_routes(addr, .{ .rx = dir_pos, .tx = RAMP });
+    } else {
+      color_config.reset_routes(addr, .{ .rx = dir_pos, .tx = [2]direction{ dir_neg, RAMP } });
+    }
+  } else {
+    if (coord == last) {
+      color_config.reset_routes(addr, .{ .rx = dir_neg, .tx = RAMP });
+    } else {
+      color_config.reset_routes(addr, .{ .rx = dir_neg, .tx = [2]direction{ dir_pos, RAMP } });
+    }
+  }
+
+  teardown.exit(c);
+}

@@ -1,0 +1,168 @@
+// Unified zero-FIFO synchronous f32 column allreduce + 1-color broadcast.
+//
+// Uses zero FIFOs, zero async microthreads, zero local tasks, zero switches,
+// and zero runtime route rewrites. Incoming child colors are sorted in
+// ascending modeled arrival order by comm_layout.csl so the first FAN_IN - 1
+// children absorb into acc_f32 and the final child streams straight to the
+// parent output queue (or to res_f32 at the root).
+
+param Nt: i16;
+param HAS_BCAST: bool;
+param IS_ROOT: bool;
+param FAN_IN: u16;
+param IN_C: [6]u16;
+param OUT_C: u16;
+param BC_C: u16;
+
+comptime {
+  @comptime_assert(Nt >= 1 and Nt <= 32766,
+                   "Nt must fit in a finite fabric DSD extent");
+  @comptime_assert((IS_ROOT and FAN_IN <= 6) or (!IS_ROOT and FAN_IN <= 5),
+                   "FAN_IN exceeds available user input queues");
+  if (!HAS_BCAST) {
+    @comptime_assert(IS_ROOT and FAN_IN == 0,
+                     "single-PE mode must be root with FAN_IN == 0");
+  } else {
+    @comptime_assert(BC_C <= 19,
+                     "BC_C must stay within user colors 0..19");
+    if (IS_ROOT) {
+      @comptime_assert(FAN_IN >= 1,
+                       "multi-PE root must have at least one child");
+    }
+  }
+}
+
+const EXT: u16 = @as(u16, Nt);
+
+const iq0 = @get_input_queue(2);
+const iq1 = @get_input_queue(3);
+const iq2 = @get_input_queue(4);
+const iq3 = @get_input_queue(5);
+const iq4 = @get_input_queue(6);
+const iq5 = @get_input_queue(7);
+const bc_iq = @get_input_queue(7);
+
+// Root transmits broadcast on OQ 2; non-root transmits reduction on OQ 2.
+const oq = @get_output_queue(2);
+
+const in0_dsd = @get_dsd(fabin_dsd, .{ .extent = EXT, .input_queue = iq0 });
+const in1_dsd = @get_dsd(fabin_dsd, .{ .extent = EXT, .input_queue = iq1 });
+const in2_dsd = @get_dsd(fabin_dsd, .{ .extent = EXT, .input_queue = iq2 });
+const in3_dsd = @get_dsd(fabin_dsd, .{ .extent = EXT, .input_queue = iq3 });
+const in4_dsd = @get_dsd(fabin_dsd, .{ .extent = EXT, .input_queue = iq4 });
+const in5_dsd = @get_dsd(fabin_dsd, .{ .extent = EXT, .input_queue = iq5 });
+const bc_in_dsd = @get_dsd(fabin_dsd, .{ .extent = EXT, .input_queue = bc_iq });
+const out_dsd = @get_dsd(fabout_dsd, .{ .extent = EXT, .output_queue = oq });
+
+// Explicit fabric DSRs keep @fadds destination and src0 in separate registers
+// so the caller's preloaded accumulator src0 DSR is preserved across iterations,
+// and avoid reloading fabric descriptors on every step.
+// Leaves DSR 0 (memcpy), DSR 1 (compiler), dest 2-3, src0 2, and src1 2-7 free.
+const out_d = @get_dsr(dsr_dest, 5);
+const bc_in_s1 = @get_dsr(dsr_src1, 8);
+const in0_s0 = @get_dsr(dsr_src0, 6);
+const in1_s0 = @get_dsr(dsr_src0, 7);
+const in2_s0 = @get_dsr(dsr_src0, 8);
+const in3_s0 = @get_dsr(dsr_src0, 9);
+const in4_s0 = @get_dsr(dsr_src0, 10);
+const in5_s0 = @get_dsr(dsr_src0, 11);
+
+inline fn get_in_dsr(comptime k: u16) dsr_src0 {
+  if (k == 0) { return in0_s0; }
+  if (k == 1) { return in1_s0; }
+  if (k == 2) { return in2_s0; }
+  if (k == 3) { return in3_s0; }
+  if (k == 4) { return in4_s0; }
+  return in5_s0;
+}
+
+fn load_dsrs() void {
+  if (HAS_BCAST) {
+    if (FAN_IN >= 1) { @load_to_dsr(in0_s0, in0_dsd); }
+    if (FAN_IN >= 2) { @load_to_dsr(in1_s0, in1_dsd); }
+    if (FAN_IN >= 3) { @load_to_dsr(in2_s0, in2_dsd); }
+    if (FAN_IN >= 4) { @load_to_dsr(in3_s0, in3_dsd); }
+    if (FAN_IN >= 5) { @load_to_dsr(in4_s0, in4_dsd); }
+    if (FAN_IN >= 6) { @load_to_dsr(in5_s0, in5_dsd); }
+    @load_to_dsr(out_d, out_dsd);
+    if (!IS_ROOT) {
+      @load_to_dsr(bc_in_s1, bc_in_dsd);
+    }
+  }
+}
+
+// Reduces acc across the column into res and clears the accumulator for the
+// next iteration. Non-root PEs clear right after sending upstream (before
+// blocking on broadcast) to hide the clear inside the broadcast wait window;
+// the root clears right after emitting the broadcast.
+inline fn allreduce_and_zero(
+  comptime acc_d: dsr_dest,
+  comptime acc_s1: dsr_src1,
+  comptime res_d: dsr_dest,
+  comptime res_s1: dsr_src1,
+) void {
+  if (!HAS_BCAST) {
+    @fmovs(res_d, acc_s1);
+    @fmovs(acc_d, 0.0);
+    return;
+  }
+
+  if (IS_ROOT) {
+    if (FAN_IN >= 2) { @fadds(acc_d, get_in_dsr(0), acc_s1); }
+    if (FAN_IN >= 3) { @fadds(acc_d, get_in_dsr(1), acc_s1); }
+    if (FAN_IN >= 4) { @fadds(acc_d, get_in_dsr(2), acc_s1); }
+    if (FAN_IN >= 5) { @fadds(acc_d, get_in_dsr(3), acc_s1); }
+    if (FAN_IN >= 6) { @fadds(acc_d, get_in_dsr(4), acc_s1); }
+    @fadds(res_d, get_in_dsr(FAN_IN - 1), acc_s1);
+    @fmovs(out_d, res_s1);
+    @fmovs(acc_d, 0.0);
+  } else {
+    if (FAN_IN == 0) {
+      @fmovs(out_d, acc_s1);
+    } else {
+      if (FAN_IN >= 2) { @fadds(acc_d, get_in_dsr(0), acc_s1); }
+      if (FAN_IN >= 3) { @fadds(acc_d, get_in_dsr(1), acc_s1); }
+      if (FAN_IN >= 4) { @fadds(acc_d, get_in_dsr(2), acc_s1); }
+      if (FAN_IN >= 5) { @fadds(acc_d, get_in_dsr(3), acc_s1); }
+      @fadds(out_d, get_in_dsr(FAN_IN - 1), acc_s1);
+    }
+    @fmovs(acc_d, 0.0);
+    @fmovs(res_d, bc_in_s1);
+  }
+}
+
+comptime {
+  if (HAS_BCAST) {
+    if (FAN_IN >= 1) {
+      @initialize_queue(iq0, .{ .color = @get_color(IN_C[0]) });
+      @block(iq0);
+    }
+    if (FAN_IN >= 2) {
+      @initialize_queue(iq1, .{ .color = @get_color(IN_C[1]) });
+      @block(iq1);
+    }
+    if (FAN_IN >= 3) {
+      @initialize_queue(iq2, .{ .color = @get_color(IN_C[2]) });
+      @block(iq2);
+    }
+    if (FAN_IN >= 4) {
+      @initialize_queue(iq3, .{ .color = @get_color(IN_C[3]) });
+      @block(iq3);
+    }
+    if (FAN_IN >= 5) {
+      @initialize_queue(iq4, .{ .color = @get_color(IN_C[4]) });
+      @block(iq4);
+    }
+    if (FAN_IN >= 6) {
+      @initialize_queue(iq5, .{ .color = @get_color(IN_C[5]) });
+      @block(iq5);
+    }
+    if (IS_ROOT) {
+      @initialize_queue(oq, .{ .color = @get_color(BC_C) });
+    } else {
+      @initialize_queue(oq, .{ .color = @get_color(OUT_C) });
+      @initialize_queue(bc_iq, .{ .color = @get_color(BC_C) });
+      @block(bc_iq);
+    }
+  }
+}

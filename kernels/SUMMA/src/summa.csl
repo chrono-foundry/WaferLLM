@@ -1,0 +1,508 @@
+// SUMMA per-PE kernel: C[M, N] = X[M, K] @ W[K, N] on a P x P grid (P >= 1).
+//
+// Uses two alternating broadcast slots (X0/Y0 on colors 0/4, X1/Y1 on colors
+// 1/5) permanently bound to queues and microthreads 2-5 (no @queue_flush, no
+// switches). Each step s broadcasts micro-panel (root = s / K_SUBS, k_sub =
+// s % K_SUBS) on slot (s & 1) while overlapping broadcast s + 1 with local
+// f32-accumulating @fmachs via gemm_tile.csl.
+//
+// Roots read directly from immutable X_tile and W_tile and emit an async
+// TEARDOWN control wavelet (ce_ignore = true) on the same output queue and
+// microthread as soon as their data push completes. A slot is reconfigured only
+// after both of its teardown handlers have run (td_ready[slot] == 2), and each
+// iteration finishes only after both slots reach td_ready == 2.
+//
+// Resource map (P >= 2; avoids memcpy/runtime colors 20-23, queues 0-1, UT 0,
+// local tasks 21, 24, 27-30, and DSR 0; DSR 1 is left free for the compiler):
+//   X0: color 0, IQ2/OQ2, UT2, dest/src1 DSR 2, done task 10
+//   Y0: color 4, IQ3/OQ3, UT3, dest/src1 DSR 3, done task 11
+//   X1: color 1, IQ4/OQ4, UT4, dest/src1 DSR 4, done task 12
+//   Y1: color 5, IQ5/OQ5, UT5, dest/src1 DSR 5, done task 13
+//   step_task: 14, epilogue_task: 15
+//   gemm_tile: dest/src0 DSRs 6-9, src1 DSRs 6-13
+
+param memcpy_params;
+
+param P: i16;
+param Mt: i16;
+param Kt: i16;
+param Kt_sub: i16;
+param Nt: i16;
+param OUT_F32: u16;
+
+const T: type = @fp16();
+const K_SUBS: u16 = @as(u16, Kt / Kt_sub);
+const S_TOTAL: u16 = @as(u16, P) * K_SUBS;
+
+const X_ELEMS: i16 = Mt * Kt_sub;
+const Y_ELEMS: i16 = Kt_sub * Nt;
+const X_WORDS: u16 = @as(u16, X_ELEMS / 2);
+const Y_WORDS: u16 = @as(u16, Y_ELEMS / 2);
+
+const XBuf = if (P >= 2) [X_ELEMS]T else [1]T;
+const WBuf = if (P >= 2) [Y_ELEMS]T else [1]T;
+const OutBuf = if (OUT_F32 != 0) [1]T else [Mt * Nt]T;
+
+var X_tile: [Mt * Kt]T align(16) = @zeros([Mt * Kt]T);
+var X_buf0: XBuf align(16) = @zeros(XBuf);
+var X_buf1: XBuf align(16) = @zeros(XBuf);
+var ptr_X: [*]T = &X_tile;
+
+var W_tile: [Kt * Nt]T align(16) = @zeros([Kt * Nt]T);
+var W_buf0: WBuf align(16) = @zeros(WBuf);
+var W_buf1: WBuf align(16) = @zeros(WBuf);
+var ptr_W: [*]T = &W_tile;
+
+var res_out: OutBuf align(16) = @zeros(OutBuf);
+
+const sys_mod = @import_module("<memcpy/memcpy>", memcpy_params);
+const layout_mod = @import_module("<layout>");
+const ctrl = @import_module("<control>");
+const timing = @import_module("timing.csl");
+const bcast_1d = @import_module("comm_lib/bcast_1d.csl");
+const gemm = @import_module("gemm_tile.csl", .{
+  .T = T,
+  .Mt = Mt,
+  .Kt_step = Kt_sub,
+  .Nt = Nt,
+  .DEST_BASE = 6,
+  .SRC1_BASE = 6,
+});
+
+var ptr_res_f32: [*]f32 = &gemm.res_f32;
+var ptr_res_16: [*]T = &res_out;
+var ptr_time_memcpy: [*]u32 = &timing.time_buf_u32;
+
+// Colors, permanent queues, microthreads, and DSRs (used when P >= 2).
+const C_X0: color = @get_color(0);
+const C_X1: color = @get_color(1);
+const C_Y0: color = @get_color(4);
+const C_Y1: color = @get_color(5);
+
+const X0_IQ: input_queue = @get_input_queue(2);
+const X0_OQ: output_queue = @get_output_queue(2);
+const Y0_IQ: input_queue = @get_input_queue(3);
+const Y0_OQ: output_queue = @get_output_queue(3);
+const X1_IQ: input_queue = @get_input_queue(4);
+const X1_OQ: output_queue = @get_output_queue(4);
+const Y1_IQ: input_queue = @get_input_queue(5);
+const Y1_OQ: output_queue = @get_output_queue(5);
+
+const X0_UT: ut_id = @get_ut_id(2);
+const Y0_UT: ut_id = @get_ut_id(3);
+const X1_UT: ut_id = @get_ut_id(4);
+const Y1_UT: ut_id = @get_ut_id(5);
+
+const x0_dest_dsr = @get_dsr(dsr_dest, 2);
+const x0_src1_dsr = @get_dsr(dsr_src1, 2);
+const y0_dest_dsr = @get_dsr(dsr_dest, 3);
+const y0_src1_dsr = @get_dsr(dsr_src1, 3);
+const x1_dest_dsr = @get_dsr(dsr_dest, 4);
+const x1_src1_dsr = @get_dsr(dsr_src1, 4);
+const y1_dest_dsr = @get_dsr(dsr_dest, 5);
+const y1_src1_dsr = @get_dsr(dsr_src1, 5);
+
+const X0_DONE_ID: local_task_id = @get_local_task_id(10);
+const Y0_DONE_ID: local_task_id = @get_local_task_id(11);
+const X1_DONE_ID: local_task_id = @get_local_task_id(12);
+const Y1_DONE_ID: local_task_id = @get_local_task_id(13);
+const STEP_TASK_ID: local_task_id = @get_local_task_id(14);
+const EPILOGUE_TASK_ID: local_task_id = @get_local_task_id(15);
+
+// Constant fabric and memory DSDs (extents count 32-bit @mov32 wavelets).
+const x0_fabin = @get_dsd(fabin_dsd, .{ .extent = X_WORDS, .input_queue = X0_IQ });
+const x0_fabout = @get_dsd(fabout_dsd, .{ .extent = X_WORDS, .output_queue = X0_OQ });
+const y0_fabin = @get_dsd(fabin_dsd, .{ .extent = Y_WORDS, .input_queue = Y0_IQ });
+const y0_fabout = @get_dsd(fabout_dsd, .{ .extent = Y_WORDS, .output_queue = Y0_OQ });
+const x1_fabin = @get_dsd(fabin_dsd, .{ .extent = X_WORDS, .input_queue = X1_IQ });
+const x1_fabout = @get_dsd(fabout_dsd, .{ .extent = X_WORDS, .output_queue = X1_OQ });
+const y1_fabin = @get_dsd(fabin_dsd, .{ .extent = Y_WORDS, .input_queue = Y1_IQ });
+const y1_fabout = @get_dsd(fabout_dsd, .{ .extent = Y_WORDS, .output_queue = Y1_OQ });
+
+const x0_td_fabout = @get_dsd(fabout_dsd, .{ .extent = 1, .control = true, .output_queue = X0_OQ });
+const y0_td_fabout = @get_dsd(fabout_dsd, .{ .extent = 1, .control = true, .output_queue = Y0_OQ });
+const x1_td_fabout = @get_dsd(fabout_dsd, .{ .extent = 1, .control = true, .output_queue = X1_OQ });
+const y1_td_fabout = @get_dsd(fabout_dsd, .{ .extent = 1, .control = true, .output_queue = Y1_OQ });
+
+const x_tile_dsd = @get_dsd(mem1d_dsd, .{ .base_address = &X_tile, .extent = X_WORDS });
+const x_buf0_dsd = @get_dsd(mem1d_dsd, .{ .base_address = &X_buf0, .extent = if (P >= 2) X_WORDS else 1 });
+const x_buf1_dsd = @get_dsd(mem1d_dsd, .{ .base_address = &X_buf1, .extent = if (P >= 2) X_WORDS else 1 });
+const w_tile_dsd = @get_dsd(mem1d_dsd, .{ .base_address = &W_tile, .extent = Y_WORDS });
+const w_buf0_dsd = @get_dsd(mem1d_dsd, .{ .base_address = &W_buf0, .extent = if (P >= 2) Y_WORDS else 1 });
+const w_buf1_dsd = @get_dsd(mem1d_dsd, .{ .base_address = &W_buf1, .extent = if (P >= 2) Y_WORDS else 1 });
+
+const TD_WORD: u32 = ctrl.encode_payload(
+  1,
+  [1]ctrl.opcode{ ctrl.opcode.TEARDOWN },
+  [1]bool{ true },
+  true,
+  {},
+);
+const td_buf: [1]u32 align(16) = [1]u32{ TD_WORD };
+const td_mem_dsd = @get_dsd(mem1d_dsd, .{ .tensor_access = |i|{1} -> td_buf[i] });
+
+// State machine for overlapping broadcasts with compute (P >= 2).
+const PHASE_IDLE: u16 = 0;
+const PHASE_WAIT_STEP: u16 = 1;
+const PHASE_STEP_PENDING: u16 = 2;
+const PHASE_WAIT_EPILOGUE: u16 = 3;
+
+var px: u16 = 0;
+var py: u16 = 0;
+var phase: u16 = PHASE_IDLE;
+var s_cur: u16 = 0;
+var root_cur: u16 = 0;
+var k_sub_cur: u16 = 0;
+var data_done_cnt: u16 = 0;
+var td_ready: [2]u16 = [2]u16{ 2, 2 };
+
+var total_warmup: i32 = 0;
+var total_iters: i32 = 1;
+var repeat_idx: i32 = 0;
+
+fn check_advance() void {
+  if (phase == PHASE_WAIT_STEP) {
+    const next_s: u16 = s_cur + 1;
+    const need_td: bool = if (next_s < S_TOTAL) (td_ready[next_s & 1] == 2) else true;
+    if (data_done_cnt == 2 and need_td) {
+      phase = PHASE_STEP_PENDING;
+      @activate(STEP_TASK_ID);
+    }
+  } else if (phase == PHASE_WAIT_EPILOGUE) {
+    if (td_ready[0] == 2 and td_ready[1] == 2) {
+      phase = PHASE_IDLE;
+      @activate(EPILOGUE_TASK_ID);
+    }
+  }
+}
+
+inline fn on_teardown(comptime slot: u16) void {
+  td_ready[slot] += 1;
+  check_advance();
+}
+
+fn td_x0() void { on_teardown(0); }
+fn td_y0() void { on_teardown(0); }
+fn td_x1() void { on_teardown(1); }
+fn td_y1() void { on_teardown(1); }
+
+inline fn on_axis_done(
+  comptime dsr_d: dsr_dest,
+  comptime dsr_s: dsr_src1,
+  comptime ut: ut_id,
+  comptime td_fabout: fabout_dsd,
+  coord: u16,
+) void {
+  if (P >= 2) {
+    if (coord == root_cur) {
+      // Queue TEARDOWN behind the completed data push on the same OQ and UT.
+      // Because this slot is not reused until its teardown handler runs, the
+      // TEARDOWN send is guaranteed drained before the next reconfiguration.
+      @load_to_dsr(dsr_d, td_fabout, .{ .async = true, .ut_id = ut });
+      @load_to_dsr(dsr_s, td_mem_dsd);
+      @mov32(dsr_d, dsr_s, .{ .async = true, .ut_id = ut });
+    }
+    data_done_cnt += 1;
+    check_advance();
+  }
+}
+
+task x0_done() void { on_axis_done(x0_dest_dsr, x0_src1_dsr, X0_UT, x0_td_fabout, px); }
+task y0_done() void { on_axis_done(y0_dest_dsr, y0_src1_dsr, Y0_UT, y0_td_fabout, py); }
+task x1_done() void { on_axis_done(x1_dest_dsr, x1_src1_dsr, X1_UT, x1_td_fabout, px); }
+task y1_done() void { on_axis_done(y1_dest_dsr, y1_src1_dsr, Y1_UT, y1_td_fabout, py); }
+
+inline fn launch_axis(
+  comptime c: color,
+  comptime dir_neg: direction,
+  comptime dir_pos: direction,
+  comptime dsr_d: dsr_dest,
+  comptime dsr_s: dsr_src1,
+  comptime ut: ut_id,
+  comptime done_id: local_task_id,
+  comptime fabin_c: fabin_dsd,
+  comptime fabout_c: fabout_dsd,
+  comptime tile_base: anytype,
+  comptime tile_dsd: mem1d_dsd,
+  comptime buf_dsd: mem1d_dsd,
+  comptime panel_elems: i16,
+  coord: u16,
+  root: u16,
+  k_sub: u16,
+) void {
+  bcast_1d.config_axis_bcast(c, dir_neg, dir_pos, coord, root, P);
+  // Reload both fabric and memory DSRs on every launch: async @mov32 consumes
+  // the memory DSR extent, and the root's TEARDOWN send overwrites the fabric
+  // DSR with a 1-wavelet control descriptor.
+  if (coord == root) {
+    @load_to_dsr(dsr_d, fabout_c, .{ .async = true, .activate = done_id, .ut_id = ut });
+    @load_to_dsr(dsr_s, tile_dsd);
+    if (K_SUBS > 1) {
+      const tile_ptr: [*]T = tile_base;
+      const elem_off: i16 = @as(i16, k_sub) * panel_elems;
+      @set_dsr_base_addr(dsr_s, @ptrcast([*]T, &tile_ptr[elem_off]));
+    }
+    @mov32(dsr_d, dsr_s, .{ .async = true, .ut_id = ut });
+  } else {
+    @load_to_dsr(dsr_d, buf_dsd);
+    @load_to_dsr(dsr_s, fabin_c, .{ .async = true, .activate = done_id, .ut_id = ut });
+    @mov32(dsr_d, dsr_s, .{ .async = true, .ut_id = ut });
+  }
+}
+
+fn launch_bcast(s: u16, root: u16, k_sub: u16) void {
+  if (P >= 2) {
+    const slot: u16 = s & 1;
+    td_ready[slot] = 0;
+    data_done_cnt = 0;
+    s_cur = s;
+    root_cur = root;
+    k_sub_cur = k_sub;
+    phase = PHASE_WAIT_STEP;
+
+    if (slot == 0) {
+      launch_axis(C_X0, WEST, EAST, x0_dest_dsr, x0_src1_dsr, X0_UT, X0_DONE_ID,
+                  x0_fabin, x0_fabout, &X_tile, x_tile_dsd, x_buf0_dsd, X_ELEMS,
+                  px, root, k_sub);
+      launch_axis(C_Y0, NORTH, SOUTH, y0_dest_dsr, y0_src1_dsr, Y0_UT, Y0_DONE_ID,
+                  y0_fabin, y0_fabout, &W_tile, w_tile_dsd, w_buf0_dsd, Y_ELEMS,
+                  py, root, k_sub);
+    } else {
+      launch_axis(C_X1, WEST, EAST, x1_dest_dsr, x1_src1_dsr, X1_UT, X1_DONE_ID,
+                  x1_fabin, x1_fabout, &X_tile, x_tile_dsd, x_buf1_dsd, X_ELEMS,
+                  px, root, k_sub);
+      launch_axis(C_Y1, NORTH, SOUTH, y1_dest_dsr, y1_src1_dsr, Y1_UT, Y1_DONE_ID,
+                  y1_fabin, y1_fabout, &W_tile, w_tile_dsd, w_buf1_dsd, Y_ELEMS,
+                  py, root, k_sub);
+    }
+  }
+}
+
+fn run_accum_panel(
+  comptime scl_base: anytype,
+  comptime dyn: bool,
+  scl_off: i16,
+  vec_ptr: [*]T,
+) void {
+  gemm.accum_panel(scl_base, dyn, scl_off, vec_ptr);
+}
+
+inline fn accum_x_vec(
+  comptime scl_base: anytype,
+  comptime dyn: bool,
+  scl_off: i16,
+  x_is_root: bool,
+  slot: u16,
+  x_off: i16,
+) void {
+  if (x_is_root) {
+    if (K_SUBS > 1) {
+      run_accum_panel(scl_base, dyn, scl_off, @ptrcast([*]T, &X_tile[x_off]));
+    } else {
+      run_accum_panel(scl_base, dyn, scl_off, &X_tile);
+    }
+  } else if (slot == 0) {
+    run_accum_panel(scl_base, dyn, scl_off, &X_buf0);
+  } else {
+    run_accum_panel(scl_base, dyn, scl_off, &X_buf1);
+  }
+}
+
+inline fn accum_w_vec(
+  comptime scl_base: anytype,
+  comptime dyn: bool,
+  scl_off: i16,
+  y_is_root: bool,
+  slot: u16,
+  y_off: i16,
+) void {
+  if (y_is_root) {
+    if (K_SUBS > 1) {
+      run_accum_panel(scl_base, dyn, scl_off, @ptrcast([*]T, &W_tile[y_off]));
+    } else {
+      run_accum_panel(scl_base, dyn, scl_off, &W_tile);
+    }
+  } else if (slot == 0) {
+    run_accum_panel(scl_base, dyn, scl_off, &W_buf0);
+  } else {
+    run_accum_panel(scl_base, dyn, scl_off, &W_buf1);
+  }
+}
+
+inline fn compute_step(sc: u16, root: u16, k_sub: u16) void {
+  const slot: u16 = sc & 1;
+  const x_is_root: bool = (px == root);
+  const y_is_root: bool = (py == root);
+  const x_off: i16 = if (K_SUBS > 1) @as(i16, k_sub) * X_ELEMS else 0;
+  const y_off: i16 = if (K_SUBS > 1) @as(i16, k_sub) * Y_ELEMS else 0;
+
+  if (gemm.VEC_IS_X) {
+    if (y_is_root) {
+      accum_x_vec(&W_tile, K_SUBS > 1, y_off, x_is_root, slot, x_off);
+    } else if (slot == 0) {
+      accum_x_vec(&W_buf0, false, 0, x_is_root, slot, x_off);
+    } else {
+      accum_x_vec(&W_buf1, false, 0, x_is_root, slot, x_off);
+    }
+  } else {
+    if (x_is_root) {
+      accum_w_vec(&X_tile, K_SUBS > 1, x_off, y_is_root, slot, y_off);
+    } else if (slot == 0) {
+      accum_w_vec(&X_buf0, false, 0, y_is_root, slot, y_off);
+    } else {
+      accum_w_vec(&X_buf1, false, 0, y_is_root, slot, y_off);
+    }
+  }
+}
+
+inline fn compute_local(k_sub: u16) void {
+  const x_off: i16 = if (K_SUBS > 1) @as(i16, k_sub) * X_ELEMS else 0;
+  const y_off: i16 = if (K_SUBS > 1) @as(i16, k_sub) * Y_ELEMS else 0;
+  if (gemm.VEC_IS_X) {
+    if (K_SUBS > 1) {
+      gemm.accum_panel(&W_tile, true, y_off, @ptrcast([*]T, &X_tile[x_off]));
+    } else {
+      gemm.accum_panel(&W_tile, false, 0, &X_tile);
+    }
+  } else {
+    if (K_SUBS > 1) {
+      gemm.accum_panel(&X_tile, true, x_off, @ptrcast([*]T, &W_tile[y_off]));
+    } else {
+      gemm.accum_panel(&X_tile, false, 0, &W_tile);
+    }
+  }
+}
+
+task step_task() void {
+  if (P >= 2) {
+    const sc: u16 = s_cur;
+    const rc: u16 = root_cur;
+    const kc: u16 = k_sub_cur;
+    const next_s: u16 = sc + 1;
+    const is_last: bool = (next_s == S_TOTAL);
+
+    if (!is_last) {
+      if (K_SUBS == 1) {
+        launch_bcast(next_s, next_s, 0);
+      } else {
+        var nr: u16 = rc;
+        var nk: u16 = kc + 1;
+        if (nk == K_SUBS) {
+          nk = 0;
+          nr += 1;
+        }
+        launch_bcast(next_s, nr, nk);
+      }
+    }
+
+    compute_step(sc, rc, kc);
+
+    if (is_last) {
+      phase = PHASE_WAIT_EPILOGUE;
+      check_advance();
+    }
+  }
+}
+
+fn start_iter() void {
+  if (repeat_idx == total_warmup) {
+    timing.tic();
+  }
+  gemm.zero_res();
+  if (P == 1) {
+    var k_sub: u16 = 0;
+    while (k_sub < K_SUBS) : (k_sub += 1) {
+      compute_local(k_sub);
+    }
+    @activate(EPILOGUE_TASK_ID);
+  } else {
+    launch_bcast(0, 0, 0);
+  }
+}
+
+task epilogue_task() void {
+  repeat_idx += 1;
+  if (repeat_idx < total_iters) {
+    start_iter();
+  } else {
+    timing.toc();
+    timing.pack();
+    if (OUT_F32 == 0) {
+      gemm.store_res_16(&res_out);
+    }
+    sys_mod.unblock_cmd_stream();
+  }
+}
+
+fn init_task() void {
+  timing.enable();
+  gemm.init();
+  if (P >= 2) {
+    px = layout_mod.get_x_coord();
+    py = layout_mod.get_y_coord();
+    td_ready[0] = 2;
+    td_ready[1] = 2;
+    phase = PHASE_IDLE;
+  }
+  sys_mod.unblock_cmd_stream();
+}
+
+fn summa_host(warmup: i16, repeat: i16) void {
+  @assert(warmup >= 0 and repeat > 0);
+  total_warmup = @as(i32, warmup);
+  total_iters = @as(i32, warmup) + @as(i32, repeat);
+  repeat_idx = 0;
+  start_iter();
+}
+
+comptime {
+  if (P >= 2) {
+    @initialize_queue(X0_IQ, .{ .color = C_X0 });
+    @initialize_queue(X0_OQ, .{ .color = C_X0 });
+    @initialize_queue(Y0_IQ, .{ .color = C_Y0 });
+    @initialize_queue(Y0_OQ, .{ .color = C_Y0 });
+    @initialize_queue(X1_IQ, .{ .color = C_X1 });
+    @initialize_queue(X1_OQ, .{ .color = C_X1 });
+    @initialize_queue(Y1_IQ, .{ .color = C_Y1 });
+    @initialize_queue(Y1_OQ, .{ .color = C_Y1 });
+
+    // Input queues are drained solely by async microthreaded @mov32.
+    @block(X0_IQ);
+    @block(Y0_IQ);
+    @block(X1_IQ);
+    @block(Y1_IQ);
+
+    // Start all four colors in teardown mode with identical placeholder routes
+    // so PEs deduplicate into 3 compiled program classes for P >= 3 and no
+    // teardown handler fires at boot.
+    @set_local_color_config(C_X0, .{ .routes = .{ .rx = .{ RAMP }, .tx = .{} }, .teardown = true });
+    @set_local_color_config(C_X1, .{ .routes = .{ .rx = .{ RAMP }, .tx = .{} }, .teardown = true });
+    @set_local_color_config(C_Y0, .{ .routes = .{ .rx = .{ RAMP }, .tx = .{} }, .teardown = true });
+    @set_local_color_config(C_Y1, .{ .routes = .{ .rx = .{ RAMP }, .tx = .{} }, .teardown = true });
+
+    @set_teardown_handler(td_x0, C_X0);
+    @set_teardown_handler(td_y0, C_Y0);
+    @set_teardown_handler(td_x1, C_X1);
+    @set_teardown_handler(td_y1, C_Y1);
+
+    @bind_local_task(x0_done, X0_DONE_ID);
+    @bind_local_task(y0_done, Y0_DONE_ID);
+    @bind_local_task(x1_done, X1_DONE_ID);
+    @bind_local_task(y1_done, Y1_DONE_ID);
+    @bind_local_task(step_task, STEP_TASK_ID);
+  }
+
+  @bind_local_task(epilogue_task, EPILOGUE_TASK_ID);
+
+  @export_symbol(ptr_X, "X");
+  @export_symbol(ptr_W, "W");
+  if (OUT_F32 != 0) {
+    @export_symbol(ptr_res_f32, "res");
+  } else {
+    @export_symbol(ptr_res_16, "res");
+  }
+  @export_symbol(ptr_time_memcpy, "time_memcpy");
+
+  @export_symbol(init_task);
+  @export_symbol(summa_host);
+}

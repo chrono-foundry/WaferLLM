@@ -33,25 +33,38 @@ You will need Cerebras SDK to reproduce our results.
 
 ### Project Structure
 
-Each unit test folder follows a consistent code structure:
+Each kernel and end-to-end module follows a consistent code structure:
 
 ```
 .
-├── clean.sh                       # Remove all build/run artifacts (repo-wide)
-├── <module_name>/                 # MeshGEMM, MeshGEMV, SUMMA, Decode, Prefill
+├── clean.sh                       # Remove all build/run artifacts (repo-wide, including kernels/)
+├── kernels/
+│   └── <kernel_name>/             # Self-contained MeshGEMM, MeshGEMV, SUMMA
+│       ├── compile.py             # Unified compile entry: --mode sim|device (stdlib only)
+│       ├── host_common.py         # Kernel-local NumPy tiling, timing, and oracle helpers
+│       ├── launch.py              # Unified host driver (simulator and WSE-3 worker, cs_python)
+│       ├── launch_device.py       # WSE-3 launcher via SdkLauncher (stdlib only)
+│       ├── run_sim.sh             # Compile + run on the simulator
+│       ├── run_device.sh          # Compile + run on a real WSE-3
+│       ├── benchmark.sh           # Standard device run (8B-4K-256 scale)
+│       └── src/
+│           ├── comm_lib/          # Communication topology / primitives (bcast_1d.csl for SUMMA)
+│           ├── gemm_tile.csl      # GEMM microkernel (MeshGEMM and SUMMA)
+│           ├── layout.csl         # PE grid + color/route configuration
+│           ├── timing.csl         # Per-PE 48-bit TSC helper
+│           └── <kernel>.csl       # Kernel implementation
+├── <module_name>/                 # Decode, Prefill
 │   ├── compile.py                 # Unified compile entry: --mode sim|device
 │   ├── launch_sim.py              # Host driver on the simulator (cs_python)
 │   ├── launch_device.py           # Host driver on WSE-3 (appliance python)
 │   ├── run_sim.sh                 # Compile + run on the simulator
 │   ├── run_device.sh              # Compile + run on a real WSE-3
 │   ├── benchmark.sh               # Standard device run (8B-4K-256 scale)
-│   ├── model_config/              # JSON configs (Decode / Prefill only)
+│   ├── model_config/              # JSON configs
 │   └── src/
-│       ├── comm_lib/              # Communication library (SUMMA uses <collectives_2d>)
-│       │   ├── comm_layout.csl    # Communication topology / routing
-│       │   └── comm_pe.csl        # PE communication primitives
+│       ├── comm_lib/              # Communication library
 │       ├── layout.csl             # PE grid + color/route configuration
-│       └── <module>.csl           # Kernel implementation
+│       └── <module>.csl           # Module implementation
 ```
 
 Build/run artifacts (`out_<cfg>/`, `compile_out/`, `log/`) are created on demand by the
@@ -68,8 +81,9 @@ We provide two main execution scripts for each module:
 
 Each module has specific parameters that can be configured. Please refer to the individual README files in each module directory:
 
-- `MeshGEMV/README.md` - Matrix-vector multiplication parameters
-- `MeshGEMM/README.md` - Matrix-matrix multiplication parameters
+- `kernels/MeshGEMV/README.md` - Matrix-vector multiplication parameters
+- `kernels/MeshGEMM/README.md` - Matrix-matrix multiplication parameters
+- `kernels/SUMMA/README.md` - SUMMA matrix-matrix multiplication parameters
 - `Prefill/README.md` - Prefill phase configuration
 - `Decode/README.md` - Decode phase configuration
 
@@ -79,6 +93,7 @@ The `comm_lib` directory in each module contains our custom communication librar
 
 - `comm_layout.csl` - Defines the communication topology and routing
 - `comm_pe.csl` - Implements the processing element communication primitives
+- `bcast_1d.csl` - Runtime 1D broadcast route helper (`kernels/SUMMA`)
 
 This library enables efficient data movement across the massive mesh of cores on the WSE-3.
 

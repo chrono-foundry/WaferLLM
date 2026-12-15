@@ -1,0 +1,623 @@
+// Pure comptime column-allreduce topology generator and static validator.
+//
+// Builds a conflict-free, spanning skewed 3 x F(5, D) 5-input binomial
+// reduction tree (with post-order interval coloring) and 1-color bidirectional
+// broadcast plan for a P-PE column (py in 0..P-1, py=0 north, py=P-1 south)
+// using only user routable colors 0..19 (leaving 20..23 free for runtime/memcpy).
+
+param P: i16;
+param W_V: u16;
+
+const DIR_NONE: u16 = 0;
+const DIR_NORTH: u16 = 1;
+const DIR_SOUTH: u16 = 2;
+const DIR_RAMP: u16 = 3;
+
+const MAX_COLORS: u16 = 20;
+const INF_TIME: i32 = 1000000000;
+
+// Modeled per-hop wire latency and per-stage cut-through latency (cycles).
+const H_HOP: u16 = 1;
+const S_STAGE: u16 = 12;
+
+// Maximum subtree sizes for a 5-input-queue skewed binomial tree:
+// F(5, 0) = 1, F(5, d) = 1 + sum_{i=1..min(5, d)} F(5, d - i).
+const CAP_LEN: i16 = 12;
+const F5 = [12]i16{ 1, 2, 4, 8, 16, 32, 63, 124, 244, 480, 944, 1856 };
+
+const H_I: i32 = @as(i32, H_HOP);
+const S_I: i32 = @as(i32, S_STAGE);
+const W_I: i32 = @as(i32, W_V);
+const Q_I: i32 = W_I + 4;
+
+comptime {
+  @comptime_assert(P >= 1, "P must be positive");
+  @comptime_assert(W_V >= 1 and W_V <= 32766, "W_V must fit in a finite DSD extent");
+}
+
+const Plan = struct {
+  root: i16,
+  bc_color: u16,
+  fan_in: [P]u16,
+  in_c: [P, 6]u16,
+  in_from_north: [P, 6]bool,
+  out_c: [P]u16,
+  out_to_south: [P]bool,
+  parent: [P]i16,
+  rx_dir: [P, 20]u16,
+  tx_dir: [P, 20]u16,
+};
+
+const Tree = struct {
+  root: i16,
+  parent: [P]i16,
+  out_c: [P]u16,
+};
+
+const Split5 = struct {
+  k: i16,
+  sz: [5]i16,
+};
+
+const Split3 = struct {
+  ok: bool,
+  k: i16,
+  s0: i16,
+  s1: i16,
+  s2: i16,
+  cost: i32,
+  cmax: i16,
+  imax: i16,
+};
+
+const T4Tables = struct {
+  phi: [P + 1]i32,
+  col_u: [P + 1]i16,
+};
+
+fn min_i16(a: i16, b: i16) i16 {
+  if (a < b) { return a; }
+  return b;
+}
+
+fn max_i16(a: i16, b: i16) i16 {
+  if (a > b) { return a; }
+  return b;
+}
+
+fn abs_i16(a: i16) i16 {
+  if (a < 0) { return -a; }
+  return a;
+}
+
+fn max_i32(a: i32, b: i32) i32 {
+  if (a > b) { return a; }
+  return b;
+}
+
+fn min_i32(a: i32, b: i32) i32 {
+  if (a < b) { return a; }
+  return b;
+}
+
+fn map_side(idx: i16, n: i16, r: i16, is_south: bool) i16 {
+  if (idx == n) { return r; }
+  if (is_south) { return P - 1 - idx; }
+  return idx;
+}
+
+fn root_window_lo(margin: i16) i16 {
+  return max_i16(0, P / 2 - margin);
+}
+
+fn root_window_hi(cap_bias: i16, extra: i16) i16 {
+  const q_bias: i16 = @as(i16, min_i32(@as(i32, cap_bias), Q_I / (2 * H_I) + @as(i32, extra)));
+  return min_i16(P - 1, P / 2 + q_bias);
+}
+
+fn trivial_tree() Tree {
+  return Tree {
+    .root = 0,
+    .parent = @constants([P]i16, @as(i16, -1)),
+    .out_c = @zeros([P]u16),
+  };
+}
+
+// ============================================================================
+// Skewed 3 x F(5, D) 5-input binomial tree
+// ============================================================================
+
+fn split_binom_5(sz: i16) Split5 {
+  var d: i16 = 0;
+  while (d + 1 < CAP_LEN and F5[d] < sz) : (d += 1) {}
+  @comptime_assert(F5[d] >= sz, "subtree exceeds F(5, D) capacity table");
+  const k_cap: i16 = min_i16(5, d);
+  var rem: i16 = sz - 1;
+  var out = Split5 { .k = 0, .sz = @zeros([5]i16) };
+  // Fill from smallest cap upward so smaller subtrees stay nearest the parent,
+  // keeping post-order interval coloring compact.
+  var i: i16 = k_cap;
+  while (i >= 1) : (i -= 1) {
+    if (rem == 0) { break; }
+    const take: i16 = min_i16(rem, F5[d - i]);
+    out.sz[out.k] = take;
+    out.k += 1;
+    rem -= take;
+  }
+  @comptime_assert(rem == 0, "internal error: binomial split remainder");
+  return out;
+}
+
+fn precompute_t4() T4Tables {
+  var phi = @zeros([P + 1]i32);
+  var col_u = @constants([P + 1]i16, @as(i16, -1));
+  var sz: i16 = 2;
+  while (sz <= P) : (sz += 1) {
+    if (sz > F5[CAP_LEN - 1]) { break; }
+    const sp = split_binom_5(sz);
+    var vals = @zeros([5]i32);
+    var off: i16 = 1;
+    var cur_max: i16 = -1;
+    var i: i16 = 0;
+    while (i < sp.k) : (i += 1) {
+      const csz: i16 = sp.sz[i];
+      const v: i32 = 2 * @as(i32, off) * H_I + phi[csz];
+      var pos: i16 = i;
+      while (pos > 0 and vals[pos - 1] > v) : (pos -= 1) {
+        vals[pos] = vals[pos - 1];
+      }
+      vals[pos] = v;
+      cur_max = max_i16(col_u[csz] + 1, cur_max + 1);
+      off += csz;
+    }
+    var t: i32 = 0;
+    i = 0;
+    while (i + 1 < sp.k) : (i += 1) {
+      t = max_i32(t, vals[i]) + Q_I;
+    }
+    phi[sz] = max_i32(t, vals[sp.k - 1]) + S_I;
+    col_u[sz] = cur_max;
+  }
+  return T4Tables { .phi = phi, .col_u = col_u };
+}
+
+fn score_split3(
+  s0: i16,
+  s1: i16,
+  s2: i16,
+  k: i16,
+  p0: i32,
+  p1: i32,
+  p2: i32,
+  u0_c: i16,
+  u1_c: i16,
+  u2_c: i16,
+) Split3 {
+  const sizes = [3]i16{ s0, s1, s2 };
+  const phis = [3]i32{ p0, p1, p2 };
+  const cols = [3]i16{ u0_c, u1_c, u2_c };
+  var vals = @zeros([3]i32);
+  var off: i16 = 1;
+  var cmax: i16 = -1;
+  var imax: i16 = -1;
+  var i: i16 = 0;
+  while (i < k) : (i += 1) {
+    const v: i32 = 2 * @as(i32, off) * H_I + phis[i];
+    var pos: i16 = i;
+    while (pos > 0 and vals[pos - 1] > v) : (pos -= 1) {
+      vals[pos] = vals[pos - 1];
+    }
+    vals[pos] = v;
+    const u: i16 = cols[i];
+    if (u > imax) { imax = u; }
+    cmax = max_i16(u + 1, cmax + 1);
+    off += sizes[i];
+  }
+  var t: i32 = 0;
+  i = 0;
+  while (i + 1 < k) : (i += 1) {
+    t = max_i32(t, vals[i]) + Q_I;
+  }
+  t = max_i32(t, vals[k - 1]);
+  return Split3 { .ok = true, .k = k, .s0 = s0, .s1 = s1, .s2 = s2, .cost = t, .cmax = cmax, .imax = imax };
+}
+
+fn better_split3(cand: Split3, cur: Split3, prefer_color: bool) bool {
+  if (!cand.ok) { return false; }
+  if (!cur.ok) { return true; }
+  if (prefer_color) {
+    if (cand.cmax != cur.cmax) { return cand.cmax < cur.cmax; }
+    return cand.cost < cur.cost;
+  }
+  if (cand.cost != cur.cost) { return cand.cost < cur.cost; }
+  return cand.cmax < cur.cmax;
+}
+
+fn empty_split3(ok: bool) Split3 {
+  return Split3 {
+    .ok = ok,
+    .k = 0,
+    .s0 = 0,
+    .s1 = 0,
+    .s2 = 0,
+    .cost = if (ok) @as(i32, 0) else INF_TIME,
+    .cmax = if (ok) @as(i16, -1) else @as(i16, 99),
+    .imax = if (ok) @as(i16, -1) else @as(i16, 99),
+  };
+}
+
+fn best_t4_side(n: i16, tbl: T4Tables, prefer_color: bool) Split3 {
+  if (n == 0) { return empty_split3(true); }
+  const max_cap: i16 = F5[CAP_LEN - 1];
+  var best = empty_split3(false);
+  if (n <= max_cap) {
+    best = score_split3(n, 0, 0, 1, tbl.phi[n], 0, 0, tbl.col_u[n], -1, -1);
+  }
+  var i: i16 = 0;
+  while (i < CAP_LEN) : (i += 1) {
+    const c1: i16 = F5[i];
+    if (c1 >= n) { break; }
+    const rem1: i16 = n - c1;
+    if (rem1 <= max_cap) {
+      const a2 = score_split3(c1, rem1, 0, 2, tbl.phi[c1], tbl.phi[rem1], 0, tbl.col_u[c1], tbl.col_u[rem1], -1);
+      if (better_split3(a2, best, prefer_color)) { best = a2; }
+      if (rem1 != c1) {
+        const b2 = score_split3(rem1, c1, 0, 2, tbl.phi[rem1], tbl.phi[c1], 0, tbl.col_u[rem1], tbl.col_u[c1], -1);
+        if (better_split3(b2, best, prefer_color)) { best = b2; }
+      }
+    }
+    var j: i16 = 0;
+    while (j < CAP_LEN) : (j += 1) {
+      const c2: i16 = F5[j];
+      if (c1 + c2 >= n) { break; }
+      const rem2: i16 = n - c1 - c2;
+      if (rem2 <= max_cap) {
+        const a3 = score_split3(
+          c1, c2, rem2, 3,
+          tbl.phi[c1], tbl.phi[c2], tbl.phi[rem2],
+          tbl.col_u[c1], tbl.col_u[c2], tbl.col_u[rem2],
+        );
+        if (better_split3(a3, best, prefer_color)) { best = a3; }
+      }
+    }
+  }
+  return best;
+}
+
+fn eval_t4_pair(sn: Split3, ss: Split3, n_phi: [3]i32, s_phi: [3]i32) i32 {
+  var vals = @zeros([6]i32);
+  var cnt: i16 = 0;
+  var side: i16 = 0;
+  while (side < 2) : (side += 1) {
+    const sp = if (side == 0) sn else ss;
+    const phis = if (side == 0) n_phi else s_phi;
+    const sizes = [3]i16{ sp.s0, sp.s1, sp.s2 };
+    var off: i16 = 1;
+    var i: i16 = 0;
+    while (i < sp.k) : (i += 1) {
+      const v: i32 = 2 * @as(i32, off) * H_I + phis[i];
+      var pos: i16 = cnt;
+      while (pos > 0 and vals[pos - 1] > v) : (pos -= 1) {
+        vals[pos] = vals[pos - 1];
+      }
+      vals[pos] = v;
+      cnt += 1;
+      off += sizes[i];
+    }
+  }
+  var t: i32 = 0;
+  var i: i16 = 0;
+  while (i + 1 < cnt) : (i += 1) {
+    t = max_i32(t, vals[i]) + Q_I;
+  }
+  return max_i32(t, vals[cnt - 1]) + 2 * W_I + S_I;
+}
+
+fn emit_binom_sub(
+  tr: Tree,
+  lo_init: i16,
+  hi_init: i16,
+  n: i16,
+  r: i16,
+  is_south: bool,
+  col_u: [P + 1]i16,
+) Tree {
+  var res = tr;
+  var stk_lo = @zeros([P]i16);
+  var stk_hi = @zeros([P]i16);
+  stk_lo[0] = lo_init;
+  stk_hi[0] = hi_init;
+  var sp: i16 = 1;
+  while (sp > 0) {
+    sp -= 1;
+    const lo: i16 = stk_lo[sp];
+    const hi: i16 = stk_hi[sp];
+    const sz: i16 = hi - lo + 1;
+    if (sz > 1) {
+      const part = split_binom_5(sz);
+      var cur_hi: i16 = hi - 1;
+      var cur_max: i16 = -1;
+      const parent_pe: i16 = map_side(hi, n, r, is_south);
+      var i: i16 = 0;
+      while (i < part.k) : (i += 1) {
+        const csz: i16 = part.sz[i];
+        const clo: i16 = cur_hi - csz + 1;
+        const e: i16 = max_i16(col_u[csz] + 1, cur_max + 1);
+        const child_pe: i16 = map_side(cur_hi, n, r, is_south);
+        res.parent[child_pe] = parent_pe;
+        res.out_c[child_pe] = @as(u16, e);
+        cur_max = e;
+        if (csz > 1) {
+          stk_lo[sp] = clo;
+          stk_hi[sp] = cur_hi;
+          sp += 1;
+        }
+        cur_hi = clo - 1;
+      }
+    }
+  }
+  return res;
+}
+
+fn build_t4() Tree {
+  if (P == 1) { return trivial_tree(); }
+  const tbl = precompute_t4();
+  const r_lo: i16 = root_window_lo(2);
+  const r_hi: i16 = root_window_hi(12, 3);
+
+  var found: bool = false;
+  var best_t: i32 = INF_TIME;
+  var best_bc: i16 = 99;
+  var best_r: i16 = P / 2;
+  var best_sn = empty_split3(false);
+  var best_ss = empty_split3(false);
+
+  var mode: i16 = 0;
+  while (mode < 2) : (mode += 1) {
+    const prefer_color: bool = (mode == 1);
+    var r: i16 = r_lo;
+    while (r <= r_hi) : (r += 1) {
+      const sn = best_t4_side(r, tbl, prefer_color);
+      const ss = best_t4_side(P - 1 - r, tbl, prefer_color);
+      if (!sn.ok or !ss.ok) { continue; }
+      const bc: i16 = if (ss.k == 0) (sn.cmax + 1) else (max_i16(sn.cmax, ss.imax) + ss.k + 1);
+      if (bc > @as(i16, MAX_COLORS - 1)) { continue; }
+      const n_phi = [3]i32{ tbl.phi[sn.s0], tbl.phi[sn.s1], tbl.phi[sn.s2] };
+      const s_phi = [3]i32{ tbl.phi[ss.s0], tbl.phi[ss.s1], tbl.phi[ss.s2] };
+      const t_ar: i32 = eval_t4_pair(sn, ss, n_phi, s_phi);
+      if (!found or t_ar < best_t or (t_ar == best_t and bc < best_bc)) {
+        found = true;
+        best_t = t_ar;
+        best_bc = bc;
+        best_r = r;
+        best_sn = sn;
+        best_ss = ss;
+      }
+    }
+    if (found) { break; }
+  }
+  @comptime_assert(found, "binomial tree cannot fit within user colors 0..19 for this P");
+
+  var tr = Tree {
+    .root = best_r,
+    .parent = @constants([P]i16, @as(i16, -1)),
+    .out_c = @zeros([P]u16),
+  };
+
+  // Emit north subtrees and root edges (nearest to farthest).
+  const nn: i16 = best_r;
+  const n_sizes = [3]i16{ best_sn.s0, best_sn.s1, best_sn.s2 };
+  var cur_hi: i16 = nn - 1;
+  var cur_max: i16 = -1;
+  var i: i16 = 0;
+  while (i < best_sn.k) : (i += 1) {
+    const csz: i16 = n_sizes[i];
+    const clo: i16 = cur_hi - csz + 1;
+    tr = emit_binom_sub(tr, clo, cur_hi, nn, best_r, false, tbl.col_u);
+    cur_max = max_i16(tbl.col_u[csz] + 1, cur_max + 1);
+    tr.parent[cur_hi] = best_r;
+    tr.out_c[cur_hi] = @as(u16, cur_max);
+    cur_hi = clo - 1;
+  }
+
+  // Emit south subtrees (reusing internal colors 0..) and distinct root edges.
+  const ns: i16 = P - 1 - best_r;
+  const s_sizes = [3]i16{ best_ss.s0, best_ss.s1, best_ss.s2 };
+  var s_cur: i16 = max_i16(cur_max, best_ss.imax);
+  cur_hi = ns - 1;
+  i = 0;
+  while (i < best_ss.k) : (i += 1) {
+    const csz: i16 = s_sizes[i];
+    const clo: i16 = cur_hi - csz + 1;
+    tr = emit_binom_sub(tr, clo, cur_hi, ns, best_r, true, tbl.col_u);
+    s_cur += 1;
+    const pe: i16 = map_side(cur_hi, ns, best_r, true);
+    tr.parent[pe] = best_r;
+    tr.out_c[pe] = @as(u16, s_cur);
+    cur_hi = clo - 1;
+  }
+  return tr;
+}
+
+// ============================================================================
+// Final assembly, arrival-time sorting, routing map, and static verification
+// ============================================================================
+
+fn build_plan() Plan {
+  const tr: Tree = if (P == 1) trivial_tree() else build_t4();
+
+  const r: i16 = tr.root;
+  @comptime_assert(r >= 0 and r < P, "root out of range");
+  @comptime_assert(tr.parent[r] == -1, "root must have no parent");
+
+  var fan_in = @zeros([P]u16);
+  var rem = @zeros([P]i16);
+  var out_to_south = @constants([P]bool, false);
+  var max_edge_c: i16 = -1;
+  var total_edges: i16 = 0;
+
+  var u: i16 = 0;
+  while (u < P) : (u += 1) {
+    if (u == r) { continue; }
+    const p: i16 = tr.parent[u];
+    @comptime_assert(p >= 0 and p < P and p != u, "invalid parent edge");
+    fan_in[p] += 1;
+    rem[p] += 1;
+    out_to_south[u] = (p > u);
+    total_edges += 1;
+    if (@as(i16, tr.out_c[u]) > max_edge_c) {
+      max_edge_c = @as(i16, tr.out_c[u]);
+    }
+  }
+  @comptime_assert(total_edges == P - 1, "tree must have P - 1 edges");
+  @comptime_assert(fan_in[r] <= 6, "root fan-in exceeds 6 input queues");
+  if (P > 1) {
+    @comptime_assert(fan_in[r] >= 1, "root must have at least one child for P > 1");
+  }
+  u = 0;
+  while (u < P) : (u += 1) {
+    if (u != r) {
+      @comptime_assert(fan_in[u] <= 5, "non-root fan-in exceeds 5 input queues");
+    }
+  }
+
+  const bc_color: u16 = if (P == 1) @as(u16, 0) else @as(u16, max_edge_c + 1);
+  @comptime_assert(P == 1 or bc_color <= MAX_COLORS - 1, "bc_color exceeds 19");
+
+  // Topological pass: verify acyclicity/spanning and sort incoming edges by
+  // ascending modeled arrival time at each parent.
+  var stack = @zeros([P]i16);
+  var sp: i16 = 0;
+  u = 0;
+  while (u < P) : (u += 1) {
+    if (rem[u] == 0) {
+      stack[sp] = u;
+      sp += 1;
+    }
+  }
+  var arr = @zeros([P, 6]i32);
+  var in_c = @zeros([P, 6]u16);
+  var in_from_north = @constants([P, 6]bool, false);
+  var cnt = @zeros([P]i16);
+  var t_out = @zeros([P]i32);
+  var visited: i16 = 0;
+
+  while (sp > 0) {
+    sp -= 1;
+    const cur: i16 = stack[sp];
+    visited += 1;
+    var t: i32 = @as(i32, abs_i16(cur - r)) * H_I;
+    const d: i16 = cnt[cur];
+    if (d == 0) {
+      t_out[cur] = t;
+    } else {
+      var k: i16 = 0;
+      while (k + 1 < d) : (k += 1) {
+        t = max_i32(t, arr[cur, k]) + Q_I;
+      }
+      t = max_i32(t, arr[cur, d - 1]);
+      t_out[cur] = t + (if (cur == r) (2 * W_I + S_I) else S_I);
+    }
+    const p: i16 = tr.parent[cur];
+    if (p != -1) {
+      const a: i32 = t_out[cur] + @as(i32, abs_i16(p - cur)) * H_I;
+      const ec: u16 = tr.out_c[cur];
+      const from_n: bool = cur < p;
+      var pos: i16 = cnt[p];
+      while (pos > 0 and arr[p, pos - 1] > a) : (pos -= 1) {
+        arr[p, pos] = arr[p, pos - 1];
+        in_c[p, pos] = in_c[p, pos - 1];
+        in_from_north[p, pos] = in_from_north[p, pos - 1];
+      }
+      arr[p, pos] = a;
+      in_c[p, pos] = ec;
+      in_from_north[p, pos] = from_n;
+      cnt[p] += 1;
+      rem[p] -= 1;
+      if (rem[p] == 0) {
+        stack[sp] = p;
+        sp += 1;
+      }
+    }
+  }
+  @comptime_assert(visited == P, "parent graph is not a single spanning tree");
+
+  // Verify every node reaches root in < P steps and all its colors are distinct.
+  u = 0;
+  while (u < P) : (u += 1) {
+    var cur: i16 = u;
+    var hops: i16 = 0;
+    while (cur != r and hops < P) : (hops += 1) {
+      cur = tr.parent[cur];
+    }
+    @comptime_assert(cur == r, "PE cannot reach root");
+
+    const d: i16 = @as(i16, fan_in[u]);
+    var i: i16 = 0;
+    while (i < d) : (i += 1) {
+      const ci: u16 = in_c[u, i];
+      @comptime_assert(ci < bc_color, "incoming color collides with broadcast color");
+      if (u != r) {
+        @comptime_assert(ci != tr.out_c[u], "incoming color equals outgoing color");
+      }
+      var j: i16 = i + 1;
+      while (j < d) : (j += 1) {
+        @comptime_assert(ci != in_c[u, j], "duplicate incoming color on PE");
+      }
+    }
+  }
+
+  // Edge-walk occupancy check and per-PE per-color route table construction.
+  var rx_dir = @zeros([P, 20]u16);
+  var tx_dir = @zeros([P, 20]u16);
+  u = 0;
+  while (u < P) : (u += 1) {
+    if (u == r) { continue; }
+    const p: i16 = tr.parent[u];
+    const c_u16: u16 = tr.out_c[u];
+    const c: i16 = @as(i16, c_u16);
+    @comptime_assert(c_u16 < bc_color, "outgoing color collides with broadcast color");
+    @comptime_assert(rx_dir[u, c] == DIR_NONE and tx_dir[u, c] == DIR_NONE,
+                     "color conflict at source PE");
+    @comptime_assert(rx_dir[p, c] == DIR_NONE and tx_dir[p, c] == DIR_NONE,
+                     "color conflict at parent PE");
+    if (p > u) {
+      rx_dir[u, c] = DIR_RAMP;
+      tx_dir[u, c] = DIR_SOUTH;
+      rx_dir[p, c] = DIR_NORTH;
+      tx_dir[p, c] = DIR_RAMP;
+      var w: i16 = u + 1;
+      while (w < p) : (w += 1) {
+        @comptime_assert(rx_dir[w, c] == DIR_NONE and tx_dir[w, c] == DIR_NONE,
+                         "color conflict at pass-through PE");
+        rx_dir[w, c] = DIR_NORTH;
+        tx_dir[w, c] = DIR_SOUTH;
+      }
+    } else {
+      rx_dir[u, c] = DIR_RAMP;
+      tx_dir[u, c] = DIR_NORTH;
+      rx_dir[p, c] = DIR_SOUTH;
+      tx_dir[p, c] = DIR_RAMP;
+      var w: i16 = p + 1;
+      while (w < u) : (w += 1) {
+        @comptime_assert(rx_dir[w, c] == DIR_NONE and tx_dir[w, c] == DIR_NONE,
+                         "color conflict at pass-through PE");
+        rx_dir[w, c] = DIR_SOUTH;
+        tx_dir[w, c] = DIR_NORTH;
+      }
+    }
+  }
+
+  return Plan {
+    .root = r,
+    .bc_color = bc_color,
+    .fan_in = fan_in,
+    .in_c = in_c,
+    .in_from_north = in_from_north,
+    .out_c = tr.out_c,
+    .out_to_south = out_to_south,
+    .parent = tr.parent,
+    .rx_dir = rx_dir,
+    .tx_dir = tx_dir,
+  };
+}
