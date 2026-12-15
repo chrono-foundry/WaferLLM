@@ -1,4 +1,0 @@
-set -e
-# Standard device config: 8B-4K-256 scale (P=256 -> 65536 PEs, M=K=N=4096).
-mkdir -p log
-./run_device.sh 256 4096 4096 4096 | tee log/device_4k_256.log

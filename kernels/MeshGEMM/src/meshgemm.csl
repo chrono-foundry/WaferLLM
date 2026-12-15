@@ -1,0 +1,193 @@
+// MeshGEMM per-PE kernel: C[M, N] = X[M, K] @ W[K, N] on a P x P grid (even P >= 4).
+//
+// Keeps X_home immutable so repeated iterations stay exact. Each repeat skews X
+// along the folded X ring into X_0_tile, runs P static two-phase 2-hop ring
+// iterations overlapped with f32-accumulating @fmachs via gemm_tile.csl,
+// and skips the final X shift while returning W to W_0_tile.
+
+param memcpy_params;
+param comm_params;
+
+param P: i16;
+param Mt: i16;
+param Kt: i16;
+param Nt: i16;
+param OUT_F32: u16;
+
+const T: type = @fp16();
+
+var X_home: [Mt * Kt]T align(16) = @zeros([Mt * Kt]T);
+var X_0_tile: [Mt * Kt]T align(16) = @zeros([Mt * Kt]T);
+var X_1_tile: [Mt * Kt]T align(16) = @zeros([Mt * Kt]T);
+var ptr_X: [*]T = &X_home;
+
+var W_0_tile: [Kt * Nt]T align(16) = @zeros([Kt * Nt]T);
+var W_1_tile: [Kt * Nt]T align(16) = @zeros([Kt * Nt]T);
+var ptr_W: [*]T = &W_0_tile;
+
+const OutBuf = if (OUT_F32 != 0) [1]T else [Mt * Nt]T;
+var res_out: OutBuf align(16) = @zeros(OutBuf);
+
+const x_finish_id: local_task_id = @get_local_task_id(9);
+const y_finish_id: local_task_id = @get_local_task_id(10);
+const next_step_id: local_task_id = @get_local_task_id(11);
+
+const sys_mod = @import_module("<memcpy/memcpy>", memcpy_params);
+const layout_mod = @import_module("<layout>");
+const timing = @import_module("timing.csl");
+
+// DSR 0 is used by memcpy; DSR 1 is left free. comm_pe uses dsr_dest 2-6,
+// dsr_src0 5-6, dsr_src1 2-4, and xdsr 1 (skew FIFO); gemm_tile uses
+// dsr_dest/dsr_src0 7-10 and dsr_src1 5-12 (separate register files do not
+// collide across IDs 5-6).
+const gemm = @import_module("gemm_tile.csl", .{
+  .T = T,
+  .Mt = Mt,
+  .Kt_step = Kt,
+  .Nt = Nt,
+  .DEST_BASE = 7,
+  .SRC1_BASE = 5,
+});
+
+const comm_mod = @import_module("comm_lib/comm_pe.csl", .{
+  .P = P,
+  .Mt = Mt,
+  .Kt = Kt,
+  .Nt = Nt,
+  .comm_params = comm_params,
+  .x_home_base = &X_home,
+  .x0_base = &X_0_tile,
+  .x1_base = &X_1_tile,
+  .w0_base = &W_0_tile,
+  .w1_base = &W_1_tile,
+  .x_finish_id = x_finish_id,
+  .y_finish_id = y_finish_id,
+  .next_step_id = next_step_id,
+  .skew_done_cb = on_skew_done,
+});
+
+var ptr_res_f32: [*]f32 = &gemm.res_f32;
+var ptr_res_16: [*]T = &res_out;
+var ptr_time_memcpy: [*]u32 = &timing.time_buf_u32;
+
+var skew_steps: u16 = 0;
+var skew_reverse: bool = false;
+var hop: i16 = 0;
+var total_warmup: i32 = 0;
+var total_iters: i32 = 0;
+var repeat_idx: i32 = 0;
+
+// Placed first so the hot hop task stays at the top of the module.
+task next_step() void {
+  @block(next_step_id);
+  run_hop();
+}
+
+task x_finish() void {
+  @block(x_finish_id);
+  @unblock(next_step_id);
+}
+
+task y_finish() void {
+  @block(y_finish_id);
+  @activate(next_step_id);
+}
+
+inline fn exec_phase(comptime phase: u16, comptime is_last: bool) void {
+  comm_mod.start_hop(phase, is_last);
+  if (phase == 0) {
+    if (gemm.VEC_IS_X) {
+      gemm.accum_panel(&W_0_tile, false, 0, &X_0_tile);
+    } else {
+      gemm.accum_panel(&X_0_tile, false, 0, &W_0_tile);
+    }
+  } else {
+    if (gemm.VEC_IS_X) {
+      gemm.accum_panel(&W_1_tile, false, 0, &X_1_tile);
+    } else {
+      gemm.accum_panel(&X_1_tile, false, 0, &W_1_tile);
+    }
+  }
+}
+
+fn run_hop() void {
+  const cur: i16 = hop;
+  hop = cur + 1;
+  if ((cur & 1) == 0) {
+    if (cur == P) {
+      start_repeat();
+      return;
+    }
+    exec_phase(0, false);
+  } else if (cur == P - 1) {
+    exec_phase(1, true);
+  } else {
+    exec_phase(1, false);
+  }
+}
+
+fn on_skew_done() void {
+  comm_mod.prepare_ring();
+  hop = 0;
+  run_hop();
+}
+
+fn start_repeat() void {
+  if (repeat_idx == total_iters) {
+    timing.toc();
+    timing.pack();
+    if (OUT_F32 == 0) {
+      gemm.store_res_16(&res_out);
+    }
+    sys_mod.unblock_cmd_stream();
+    return;
+  }
+  if (repeat_idx == total_warmup) {
+    timing.tic();
+  }
+  repeat_idx += 1;
+  gemm.zero_res();
+  comm_mod.start_skew(skew_steps, skew_reverse);
+}
+
+fn init_task() void {
+  timing.enable();
+  gemm.init();
+  const py: u16 = layout_mod.get_y_coord();
+  if ((py & 1) == 0) {
+    skew_steps = py / 2;
+    skew_reverse = true;
+  } else {
+    skew_steps = (py + 1) / 2;
+    skew_reverse = false;
+  }
+  sys_mod.unblock_cmd_stream();
+}
+
+fn meshgemm_host(warmup: i16, repeat: i16) void {
+  total_warmup = @as(i32, warmup);
+  total_iters = @as(i32, warmup) + @as(i32, repeat);
+  repeat_idx = 0;
+  start_repeat();
+}
+
+comptime {
+  @bind_local_task(x_finish, x_finish_id);
+  @bind_local_task(y_finish, y_finish_id);
+  @bind_local_task(next_step, next_step_id);
+  @block(x_finish_id);
+  @block(y_finish_id);
+  @block(next_step_id);
+
+  @export_symbol(ptr_X, "X");
+  @export_symbol(ptr_W, "W");
+  if (OUT_F32 != 0) {
+    @export_symbol(ptr_res_f32, "res");
+  } else {
+    @export_symbol(ptr_res_16, "res");
+  }
+  @export_symbol(ptr_time_memcpy, "time_memcpy");
+
+  @export_symbol(init_task);
+  @export_symbol(meshgemm_host);
+}

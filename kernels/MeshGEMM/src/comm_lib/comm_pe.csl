@@ -1,0 +1,217 @@
+// MeshGEMM per-PE communication primitives.
+//
+// Uses 3 queue pairs (IQ/OQ 2-4) and 4 microthreads (UT 1-4):
+//   - Initial X skew: sliced and chunked streaming FIFO ring shift (reusing the
+//     forward X ring for odd rows and the dedicated reverse ring for even rows).
+//     Each async fabric transfer is bounded by MAX_CHUNK_WORDS (32766)
+//     to stay strictly below the infinite-extent sentinel 32767.
+//   - Main loop: static two-phase 32-bit async transfers using const DSDs.
+
+param P: i16;
+param Mt: i16;
+param Kt: i16;
+param Nt: i16;
+
+param comm_params;
+param x_home_base: *[Mt * Kt]@fp16();
+param x0_base: *[Mt * Kt]@fp16();
+param x1_base: *[Mt * Kt]@fp16();
+param w0_base: *[Kt * Nt]@fp16();
+param w1_base: *[Kt * Nt]@fp16();
+
+param x_finish_id: local_task_id;
+param y_finish_id: local_task_id;
+param next_step_id: local_task_id;
+param skew_done_cb: fn () void;
+
+const T: type = @fp16();
+const X_WORDS: i16 = (Mt * Kt) / 2;
+const Y_WORDS: i16 = (Kt * Nt) / 2;
+const SLICE_WORDS: i16 = if (X_WORDS < 256) X_WORDS else 256;
+const SINGLE_SLICE: bool = (SLICE_WORDS == X_WORDS);
+const MAX_CHUNK_WORDS: u16 = 32766;
+
+comptime {
+  @comptime_assert(X_WORDS >= 1 and X_WORDS <= 32766,
+                   "X tile wavelet count must be in [1, 32766]");
+  @comptime_assert(Y_WORDS >= 1 and Y_WORDS <= 32766,
+                   "Y tile wavelet count must be in [1, 32766]");
+}
+
+const x_iq = @get_input_queue(2);
+const x_oq = @get_output_queue(2);
+const x_rev_iq = @get_input_queue(3);
+const x_rev_oq = @get_output_queue(3);
+const y_iq = @get_input_queue(4);
+const y_oq = @get_output_queue(4);
+
+const ut1 = @get_ut_id(1);
+const ut2 = @get_ut_id(2);
+const ut3 = @get_ut_id(3);
+const ut4 = @get_ut_id(4);
+
+const skew_step_done_id: local_task_id = @get_local_task_id(8);
+
+// Fabric DSRs (reloaded between skew and ring phases).
+const x_out_dsr = @get_dsr(dsr_dest, 2);
+const x_in_dsr = @get_dsr(dsr_src1, 2);
+const y_out_dsr = @get_dsr(dsr_dest, 3);
+const y_in_dsr = @get_dsr(dsr_src1, 3);
+
+// Memory buffer DSRs (reloaded from const DSDs every hop because async @mov32 consumes length).
+// DSR 4 (dest/src1) and XDSR 1 are reserved for the skew FIFO.
+const x_recv_buf_dsr = @get_dsr(dsr_dest, 5);
+const x_send_buf_dsr = @get_dsr(dsr_src0, 5);
+const y_recv_buf_dsr = @get_dsr(dsr_dest, 6);
+const y_send_buf_dsr = @get_dsr(dsr_src0, 6);
+
+const x_in_dsd = @get_dsd(fabin_dsd, .{ .extent = @as(u16, X_WORDS), .input_queue = x_iq });
+const x_out_dsd = @get_dsd(fabout_dsd, .{ .extent = @as(u16, X_WORDS), .output_queue = x_oq });
+const x_rev_in_dsd = @get_dsd(fabin_dsd, .{ .extent = @as(u16, X_WORDS), .input_queue = x_rev_iq });
+const x_rev_out_dsd = @get_dsd(fabout_dsd, .{ .extent = @as(u16, X_WORDS), .output_queue = x_rev_oq });
+const y_in_dsd = @get_dsd(fabin_dsd, .{ .extent = @as(u16, Y_WORDS), .input_queue = y_iq });
+const y_out_dsd = @get_dsd(fabout_dsd, .{ .extent = @as(u16, Y_WORDS), .output_queue = y_oq });
+
+const x_home_full_dsd = @get_dsd(mem1d_dsd, .{ .base_address = x_home_base, .extent = @as(u16, X_WORDS) });
+const x0_full_dsd = @get_dsd(mem1d_dsd, .{ .base_address = x0_base, .extent = @as(u16, X_WORDS) });
+const x1_full_dsd = @get_dsd(mem1d_dsd, .{ .base_address = x1_base, .extent = @as(u16, X_WORDS) });
+const w0_full_dsd = @get_dsd(mem1d_dsd, .{ .base_address = w0_base, .extent = @as(u16, Y_WORDS) });
+const w1_full_dsd = @get_dsd(mem1d_dsd, .{ .base_address = w1_base, .extent = @as(u16, Y_WORDS) });
+
+// Holds 2 * SLICE_WORDS wavelets so every PE starts a slice at most half full
+// and the ring cannot deadlock while concurrently pushing and popping.
+var fifo_buf: [2 * SLICE_WORDS]u32 align(16) = @zeros([2 * SLICE_WORDS]u32);
+const skew_fifo = @allocate_fifo(fifo_buf, .{
+  .dest = @get_dsr(dsr_dest, 4),
+  .src = @get_dsr(dsr_src1, 4),
+  .xdsr = @get_xdsr(1),
+});
+
+var skew_total_steps: u16 = 0;
+var skew_rem_steps: u16 = 0;
+var skew_reverse: bool = false;
+var skew_off_words: u16 = 0;
+var skew_cur_len: u16 = 0;
+
+fn launch_fifo_chunk() void {
+  const max_steps: u16 = MAX_CHUNK_WORDS / skew_cur_len;
+  const c_steps: u16 = if (skew_rem_steps < max_steps) skew_rem_steps else max_steps;
+  skew_rem_steps -= c_steps;
+  const cw: u16 = c_steps * skew_cur_len;
+
+  const out_dsd = @set_dsd_length(if (skew_reverse) x_rev_out_dsd else x_out_dsd, cw);
+  const in_dsd = @set_dsd_length(if (skew_reverse) x_rev_in_dsd else x_in_dsd, cw);
+  @load_to_dsr(x_out_dsr, out_dsd, .{ .async = true, .unblock = skew_step_done_id, .ut_id = ut1 });
+  @load_to_dsr(x_in_dsr, in_dsd, .{ .async = true, .activate = skew_step_done_id, .ut_id = ut2 });
+
+  @set_fifo_write_length(skew_fifo, cw);
+  @mov32(skew_fifo, x_in_dsr, .{ .async = true, .activate = skew_step_done_id });
+  @set_fifo_read_length(skew_fifo, cw);
+  @mov32(x_out_dsr, skew_fifo, .{ .async = true, .unblock = skew_step_done_id });
+}
+
+fn launch_fifo_slice() void {
+  const rem_words: u16 = @as(u16, X_WORDS) - skew_off_words;
+  const sw: u16 = @as(u16, SLICE_WORDS);
+  skew_cur_len = if (rem_words < sw) rem_words else sw;
+
+  @set_fifo_write_length(skew_fifo, skew_cur_len);
+  if (SINGLE_SLICE) {
+    @mov32(skew_fifo, x_home_full_dsd);
+  } else {
+    const base_ptr: [*]T = x_home_base;
+    const slice_ptr = @ptrcast([*]T, &base_ptr[skew_off_words * 2]);
+    const src_dsd = @set_dsd_length(@set_dsd_base_addr(x_home_full_dsd, slice_ptr), skew_cur_len);
+    @mov32(skew_fifo, src_dsd);
+  }
+
+  skew_rem_steps = skew_total_steps;
+  launch_fifo_chunk();
+}
+
+task skew_step_done() void {
+  @block(skew_step_done_id);
+  if (skew_rem_steps > 0) {
+    launch_fifo_chunk();
+    return;
+  }
+  @set_fifo_read_length(skew_fifo, skew_cur_len);
+  if (SINGLE_SLICE) {
+    @mov32(x0_full_dsd, skew_fifo);
+  } else {
+    const dst_base: [*]T = x0_base;
+    const slice_ptr = @ptrcast([*]T, &dst_base[skew_off_words * 2]);
+    const dst_dsd = @set_dsd_length(@set_dsd_base_addr(x0_full_dsd, slice_ptr), skew_cur_len);
+    @mov32(dst_dsd, skew_fifo);
+  }
+  skew_off_words += skew_cur_len;
+  if (skew_off_words < @as(u16, X_WORDS)) {
+    launch_fifo_slice();
+  } else {
+    skew_done_cb();
+  }
+}
+
+// Shifts X_home by `steps` positions along the forward or reverse X ring into X_0_tile.
+fn start_skew(steps: u16, reverse: bool) void {
+  if (steps == 0) {
+    @mov32(x0_full_dsd, x_home_full_dsd);
+    skew_done_cb();
+    return;
+  }
+  skew_total_steps = steps;
+  skew_reverse = reverse;
+  skew_off_words = 0;
+  launch_fifo_slice();
+}
+
+fn prepare_ring() void {
+  @load_to_dsr(x_out_dsr, x_out_dsd, .{ .async = true, .unblock = x_finish_id, .ut_id = ut1 });
+  @load_to_dsr(x_in_dsr, x_in_dsd, .{ .async = true, .activate = x_finish_id, .ut_id = ut2 });
+  @load_to_dsr(y_out_dsr, y_out_dsd, .{ .async = true, .unblock = y_finish_id, .ut_id = ut3 });
+  @load_to_dsr(y_in_dsr, y_in_dsd, .{ .async = true, .activate = y_finish_id, .ut_id = ut4 });
+}
+
+inline fn start_hop(comptime phase: u16, comptime is_last: bool) void {
+  if (!is_last) {
+    if (phase == 0) {
+      @load_to_dsr(x_send_buf_dsr, x0_full_dsd);
+      @load_to_dsr(x_recv_buf_dsr, x1_full_dsd);
+    } else {
+      @load_to_dsr(x_send_buf_dsr, x1_full_dsd);
+      @load_to_dsr(x_recv_buf_dsr, x0_full_dsd);
+    }
+    @mov32(x_out_dsr, x_send_buf_dsr, .{ .async = true, .unblock = x_finish_id });
+    @mov32(x_recv_buf_dsr, x_in_dsr, .{ .async = true, .activate = x_finish_id });
+  } else {
+    // Skip the final X shift because each repeat reloads X from X_home; unblock
+    // next_step so y_finish alone releases the ring epilogue once W returns to W_0.
+    @unblock(next_step_id);
+  }
+
+  if (phase == 0) {
+    @load_to_dsr(y_send_buf_dsr, w0_full_dsd);
+    @load_to_dsr(y_recv_buf_dsr, w1_full_dsd);
+  } else {
+    @load_to_dsr(y_send_buf_dsr, w1_full_dsd);
+    @load_to_dsr(y_recv_buf_dsr, w0_full_dsd);
+  }
+  @mov32(y_out_dsr, y_send_buf_dsr, .{ .async = true, .unblock = y_finish_id });
+  @mov32(y_recv_buf_dsr, y_in_dsr, .{ .async = true, .activate = y_finish_id });
+}
+
+comptime {
+  @initialize_queue(x_iq, .{ .color = comm_params.x_recv_color });
+  @initialize_queue(x_oq, .{ .color = comm_params.x_send_color });
+  @initialize_queue(x_rev_iq, .{ .color = comm_params.x_rev_recv_color });
+  @initialize_queue(x_rev_oq, .{ .color = comm_params.x_rev_send_color });
+  @initialize_queue(y_iq, .{ .color = comm_params.y_recv_color });
+  @initialize_queue(y_oq, .{ .color = comm_params.y_send_color });
+
+  @block(x_iq);
+  @block(x_rev_iq);
+  @block(y_iq);
+
+  @bind_local_task(skew_step_done, skew_step_done_id);
+  @block(skew_step_done_id);
+}

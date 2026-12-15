@@ -1,0 +1,334 @@
+// Outer-product f32-accumulating GEMM microkernel for MeshGEMM.
+//
+// Computes C += X^T_k * W_k where per-PE tiles are stored as:
+//   X: [Kt_step][Mt] of T  (row-major in k, contiguous in m)
+//   W: [Kt_step][Nt] of T  (row-major in k, contiguous in n)
+//
+// Chooses the longer output axis L = max(Mt, Nt) as the contiguous SIMD vector
+// dimension and S = min(Mt, Nt) as the broadcast scalar dimension. When S is
+// even, pairs of 16-bit scalars are fetched as 32-bit words via single-step
+// DSRs inside @map to feed four @fmachs operations per step.
+//
+// Internal accumulator layout is res_f32[S][L]:
+//   - If Mt >= Nt (VEC_IS_X): res_f32 is [Nt][Mt], matching store_res_16 order.
+//   - If Mt <  Nt (!VEC_IS_X): res_f32 is [Mt][Nt]; store_res_16 transposes to [Nt][Mt].
+
+param T: type;
+param Mt: i16;
+param Kt_step: i16;
+param Nt: i16;
+param DEST_BASE: u16;
+param SRC1_BASE: u16;
+
+const VEC_IS_X: bool = (Mt >= Nt);
+const L: i16 = if (VEC_IS_X) Mt else Nt;
+const S: i16 = if (VEC_IS_X) Nt else Mt;
+const S_EVEN: bool = (S % 2) == 0;
+const UNROLL_S: bool = (S <= 24);
+
+comptime {
+  @comptime_assert(Mt >= 1 and Kt_step >= 1 and Nt >= 1,
+                   "tile dimensions must be positive");
+  @comptime_assert(S <= 127,
+                   "min(Mt, Nt) must fit in signed 8-bit mem1d_dsd stride");
+}
+
+var res_f32: [Mt * Nt]f32 align(16) = @zeros([Mt * Nt]f32);
+const dummy_vec: [1]T align(16) = @zeros([1]T);
+
+// Accumulator destination and source-0 DSRs share IDs as required by @fmachs.
+const d0 = @get_dsr(dsr_dest, DEST_BASE + 0);
+const d1 = @get_dsr(dsr_dest, DEST_BASE + 1);
+const d2 = @get_dsr(dsr_dest, DEST_BASE + 2);
+const d3 = @get_dsr(dsr_dest, DEST_BASE + 3);
+
+const a0 = @get_dsr(dsr_src0, DEST_BASE + 0);
+const a1 = @get_dsr(dsr_src0, DEST_BASE + 1);
+const a2 = @get_dsr(dsr_src0, DEST_BASE + 2);
+const a3 = @get_dsr(dsr_src0, DEST_BASE + 3);
+
+// Vector-operand DSRs advance across k automatically via .save_address = true.
+const v0 = @get_dsr(dsr_src1, SRC1_BASE + 0);
+const v1 = @get_dsr(dsr_src1, SRC1_BASE + 1);
+const v2 = @get_dsr(dsr_src1, SRC1_BASE + 2);
+const v3 = @get_dsr(dsr_src1, SRC1_BASE + 3);
+
+// Single-step scalar-operand DSRs consumed by @map (s_dsr2/s_dsr3 handle odd S).
+const s_dsr0 = @get_dsr(dsr_src1, SRC1_BASE + 4);
+const s_dsr1 = @get_dsr(dsr_src1, SRC1_BASE + 5);
+const s_dsr2 = @get_dsr(dsr_src1, SRC1_BASE + 6);
+const s_dsr3 = @get_dsr(dsr_src1, SRC1_BASE + 7);
+
+const res_all_dsd = @get_dsd(mem1d_dsd, .{ .tensor_access = |i|{Mt * Nt} -> res_f32[i] });
+const res_row_tmpl = @get_dsd(mem1d_dsd, .{ .base_address = &res_f32, .extent = @as(u16, L) });
+const vec_row_tmpl = @get_dsd(mem1d_dsd, .{ .base_address = &dummy_vec, .extent = @as(u16, L) });
+
+inline fn bind_acc_dsr(comptime dsr_d: dsr_dest, comptime dsr_a: dsr_src0, comptime row: i16) void {
+  const safe_row: i16 = if (row < S) row else 0;
+  // mem1d_dsd .offset counts 16-bit words; each f32 occupies 2 words.
+  const dsd = @get_dsd(mem1d_dsd, .{
+    .base_address = &res_f32,
+    .extent = @as(u16, L),
+    .offset = safe_row * L * 2,
+  });
+  @load_to_dsr(dsr_d, dsd, .{ .save_address = false });
+  @load_to_dsr(dsr_a, dsd, .{ .save_address = false });
+}
+
+fn init() void {
+  bind_acc_dsr(d0, a0, 0);
+  bind_acc_dsr(d1, a1, 1);
+  bind_acc_dsr(d2, a2, 2);
+  bind_acc_dsr(d3, a3, 3);
+  @load_to_dsr(v0, vec_row_tmpl, .{ .save_address = true });
+  @load_to_dsr(v1, vec_row_tmpl, .{ .save_address = true });
+  @load_to_dsr(v2, vec_row_tmpl, .{ .save_address = true });
+  @load_to_dsr(v3, vec_row_tmpl, .{ .save_address = true });
+}
+
+fn zero_res() void {
+  @fmovs(res_all_dsd, 0.0);
+}
+
+inline fn lo_fp16(pair: u32) T {
+  return @bitcast(T, @as(u16, pair));
+}
+
+inline fn hi_fp16(pair: u32) T {
+  return @bitcast(T, @as(u16, pair >> @as(u16, 16)));
+}
+
+fn map_4_u32(p0: u32, p1: u32) void {
+  @fmachs(d0, a0, v0, lo_fp16(p0));
+  @fmachs(d1, a1, v1, hi_fp16(p0));
+  @fmachs(d2, a2, v2, lo_fp16(p1));
+  @fmachs(d3, a3, v3, hi_fp16(p1));
+}
+
+fn map_2_u32(p0: u32) void {
+  @fmachs(d0, a0, v0, lo_fp16(p0));
+  @fmachs(d1, a1, v1, hi_fp16(p0));
+}
+
+fn map_4_h(x0: T, x1: T, x2: T, x3: T) void {
+  @fmachs(d0, a0, v0, x0);
+  @fmachs(d1, a1, v1, x1);
+  @fmachs(d2, a2, v2, x2);
+  @fmachs(d3, a3, v3, x3);
+}
+
+fn map_3_h(x0: T, x1: T, x2: T) void {
+  @fmachs(d0, a0, v0, x0);
+  @fmachs(d1, a1, v1, x1);
+  @fmachs(d2, a2, v2, x2);
+}
+
+fn map_2_h(x0: T, x1: T) void {
+  @fmachs(d0, a0, v0, x0);
+  @fmachs(d1, a1, v1, x1);
+}
+
+fn map_1_h(x0: T) void {
+  @fmachs(d0, a0, v0, x0);
+}
+
+inline fn rebase_acc_4(row: i16) void {
+  const r0: i16 = row * L;
+  @set_dsr_base_addr(d0, @ptrcast([*]f32, &res_f32[r0]));
+  @set_dsr_base_addr(a0, @ptrcast([*]f32, &res_f32[r0]));
+  @set_dsr_base_addr(d1, @ptrcast([*]f32, &res_f32[r0 + L]));
+  @set_dsr_base_addr(a1, @ptrcast([*]f32, &res_f32[r0 + L]));
+  @set_dsr_base_addr(d2, @ptrcast([*]f32, &res_f32[r0 + 2 * L]));
+  @set_dsr_base_addr(a2, @ptrcast([*]f32, &res_f32[r0 + 2 * L]));
+  @set_dsr_base_addr(d3, @ptrcast([*]f32, &res_f32[r0 + 3 * L]));
+  @set_dsr_base_addr(a3, @ptrcast([*]f32, &res_f32[r0 + 3 * L]));
+}
+
+inline fn rebase_acc_n(comptime count: i16, row: i16) void {
+  const r0: i16 = row * L;
+  if (count >= 1) {
+    @set_dsr_base_addr(d0, @ptrcast([*]f32, &res_f32[r0]));
+    @set_dsr_base_addr(a0, @ptrcast([*]f32, &res_f32[r0]));
+  }
+  if (count >= 2) {
+    @set_dsr_base_addr(d1, @ptrcast([*]f32, &res_f32[r0 + L]));
+    @set_dsr_base_addr(a1, @ptrcast([*]f32, &res_f32[r0 + L]));
+  }
+  if (count >= 3) {
+    @set_dsr_base_addr(d2, @ptrcast([*]f32, &res_f32[r0 + 2 * L]));
+    @set_dsr_base_addr(a2, @ptrcast([*]f32, &res_f32[r0 + 2 * L]));
+  }
+}
+
+inline fn rebase_vec_n(comptime count: i16, vec_ptr: [*]T) void {
+  if (count >= 1) { @set_dsr_base_addr(v0, vec_ptr); }
+  if (count >= 2) { @set_dsr_base_addr(v1, vec_ptr); }
+  if (count >= 3) { @set_dsr_base_addr(v2, vec_ptr); }
+  if (count >= 4) { @set_dsr_base_addr(v3, vec_ptr); }
+}
+
+// Reloads a single-step scalar DSR from a comptime base descriptor so both its
+// remaining extent and base address are restored before @map.
+inline fn load_scl_const(
+  comptime dsr: dsr_src1,
+  comptime scl_base: anytype,
+  comptime ext: i16,
+  comptime stride: i16,
+  comptime word_off: i16,
+) void {
+  const dsd = @get_dsd(mem1d_dsd, .{
+    .base_address = scl_base,
+    .extent = @as(u16, ext),
+    .stride = @as(i8, stride),
+    .offset = word_off,
+  });
+  @load_to_dsr(dsr, dsd, .{ .single_step = true });
+}
+
+inline fn load_scl_dyn(
+  comptime dsr: dsr_src1,
+  comptime scl_base: anytype,
+  comptime ext: i16,
+  comptime stride: i16,
+  elem_off: i16,
+) void {
+  const dsd = @get_dsd(mem1d_dsd, .{
+    .base_address = scl_base,
+    .extent = @as(u16, ext),
+    .stride = @as(i8, stride),
+  });
+  @load_to_dsr(dsr, dsd, .{ .single_step = true });
+  const ptr: [*]T = scl_base;
+  @set_dsr_base_addr(dsr, @ptrcast([*]T, &ptr[elem_off]));
+}
+
+inline fn run_group4_const(
+  comptime scl_base: anytype,
+  comptime s0: i16,
+  vec_ptr: [*]T,
+) void {
+  if (S > 4) { rebase_acc_4(s0); }
+  rebase_vec_n(4, vec_ptr);
+  if (S_EVEN) {
+    load_scl_const(s_dsr0, scl_base, Kt_step, S / 2, s0);
+    load_scl_const(s_dsr1, scl_base, Kt_step, S / 2, s0 + 2);
+    @map(map_4_u32, s_dsr0, s_dsr1);
+  } else {
+    load_scl_const(s_dsr0, scl_base, Kt_step, S, s0);
+    load_scl_const(s_dsr1, scl_base, Kt_step, S, s0 + 1);
+    load_scl_const(s_dsr2, scl_base, Kt_step, S, s0 + 2);
+    load_scl_const(s_dsr3, scl_base, Kt_step, S, s0 + 3);
+    @map(map_4_h, s_dsr0, s_dsr1, s_dsr2, s_dsr3);
+  }
+}
+
+inline fn run_group4_dyn(
+  comptime scl_base: anytype,
+  base_off: i16,
+  s0: i16,
+  vec_ptr: [*]T,
+) void {
+  if (S > 4) { rebase_acc_4(s0); }
+  rebase_vec_n(4, vec_ptr);
+  const off: i16 = base_off + s0;
+  if (S_EVEN) {
+    load_scl_dyn(s_dsr0, scl_base, Kt_step, S / 2, off);
+    load_scl_dyn(s_dsr1, scl_base, Kt_step, S / 2, off + 2);
+    @map(map_4_u32, s_dsr0, s_dsr1);
+  } else {
+    load_scl_dyn(s_dsr0, scl_base, Kt_step, S, off);
+    load_scl_dyn(s_dsr1, scl_base, Kt_step, S, off + 1);
+    load_scl_dyn(s_dsr2, scl_base, Kt_step, S, off + 2);
+    load_scl_dyn(s_dsr3, scl_base, Kt_step, S, off + 3);
+    @map(map_4_h, s_dsr0, s_dsr1, s_dsr2, s_dsr3);
+  }
+}
+
+inline fn run_tail(
+  comptime scl_base: anytype,
+  comptime HAS_DYN_OFF: bool,
+  base_off: i16,
+  vec_ptr: [*]T,
+) void {
+  const rem: i16 = S % 4;
+  const s0: i16 = S - rem;
+  if (rem == 0) { return; }
+  if (S > 4) { rebase_acc_n(rem, s0); }
+  rebase_vec_n(rem, vec_ptr);
+  if (S_EVEN) {
+    // rem is necessarily 2.
+    if (HAS_DYN_OFF) {
+      load_scl_dyn(s_dsr0, scl_base, Kt_step, S / 2, base_off + s0);
+    } else {
+      load_scl_const(s_dsr0, scl_base, Kt_step, S / 2, s0);
+    }
+    @map(map_2_u32, s_dsr0);
+  } else if (rem == 1) {
+    if (HAS_DYN_OFF) {
+      load_scl_dyn(s_dsr0, scl_base, Kt_step, S, base_off + s0);
+    } else {
+      load_scl_const(s_dsr0, scl_base, Kt_step, S, s0);
+    }
+    @map(map_1_h, s_dsr0);
+  } else {
+    // rem is necessarily 3 when S is odd and rem != 1.
+    if (HAS_DYN_OFF) {
+      load_scl_dyn(s_dsr0, scl_base, Kt_step, S, base_off + s0);
+      load_scl_dyn(s_dsr1, scl_base, Kt_step, S, base_off + s0 + 1);
+      load_scl_dyn(s_dsr2, scl_base, Kt_step, S, base_off + s0 + 2);
+    } else {
+      load_scl_const(s_dsr0, scl_base, Kt_step, S, s0);
+      load_scl_const(s_dsr1, scl_base, Kt_step, S, s0 + 1);
+      load_scl_const(s_dsr2, scl_base, Kt_step, S, s0 + 2);
+    }
+    @map(map_3_h, s_dsr0, s_dsr1, s_dsr2);
+  }
+}
+
+// Accumulates one Kt_step panel. Pass the scalar-axis array address as a
+// comptime pointer (e.g., &W_0_tile when Mt >= Nt, or &X_0_tile when Mt < Nt).
+// Callers passing HAS_DYN_OFF = true with even min(Mt, Nt) must keep
+// scl_base_off even because @map reads 32-bit pairs.
+inline fn accum_panel(
+  comptime scl_base: anytype,
+  comptime HAS_DYN_OFF: bool,
+  scl_base_off: i16,
+  vec_ptr: [*]T,
+) void {
+  const full_groups: i16 = S / 4;
+  if (UNROLL_S and !HAS_DYN_OFF) {
+    inline for (@range(i16, full_groups)) |g| {
+      run_group4_const(scl_base, g * 4, vec_ptr);
+    }
+  } else {
+    var s0: i16 = 0;
+    while (s0 + 4 <= S) : (s0 += 4) {
+      run_group4_dyn(scl_base, scl_base_off, s0, vec_ptr);
+    }
+  }
+  run_tail(scl_base, HAS_DYN_OFF, scl_base_off, vec_ptr);
+}
+
+// Casts accumulated f32 tile to [Nt][Mt] 16-bit output outside the timed loop.
+fn store_res_16(comptime out_base: anytype) void {
+  if (VEC_IS_X) {
+    const out_all_dsd = @get_dsd(mem1d_dsd, .{
+      .base_address = out_base,
+      .extent = @as(u16, Mt * Nt),
+    });
+    @fs2h(out_all_dsd, res_all_dsd);
+  } else {
+    var src_dsd = res_row_tmpl;
+    var dst_dsd = @get_dsd(mem1d_dsd, .{
+      .base_address = out_base,
+      .extent = @as(u16, Nt),
+      .stride = @as(i8, Mt),
+    });
+    var m: i16 = 0;
+    while (m < Mt) : (m += 1) {
+      @fs2h(dst_dsd, src_dsd);
+      src_dsd = @increment_dsd_offset(src_dsd, Nt, f32);
+      dst_dsd = @increment_dsd_offset(dst_dsd, 1, T);
+    }
+  }
+}

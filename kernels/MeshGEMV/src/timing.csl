@@ -1,0 +1,31 @@
+// Per-PE 48-bit timestamp-counter helper.
+//
+// Exports three packed u32 words containing (tsc_start, tsc_end) in raw integer
+// form so host readback never interprets timestamp bits as floating point.
+// The counter stays enabled across repeated host calls instead of calling
+// disable_tsc().
+
+const timestamp = @import_module("<time>");
+
+var tsc_start: [timestamp.tsc_size_words]u16 = @zeros([timestamp.tsc_size_words]u16);
+var tsc_end: [timestamp.tsc_size_words]u16 = @zeros([timestamp.tsc_size_words]u16);
+
+var time_buf_u32: [3]u32 align(16) = @zeros([3]u32);
+
+fn enable() void {
+  timestamp.enable_tsc();
+}
+
+fn tic() void {
+  timestamp.get_timestamp(&tsc_start);
+}
+
+fn toc() void {
+  timestamp.get_timestamp(&tsc_end);
+}
+
+fn pack() void {
+  time_buf_u32[0] = (@as(u32, tsc_start[1]) << @as(u16, 16)) | @as(u32, tsc_start[0]);
+  time_buf_u32[1] = (@as(u32, tsc_end[0]) << @as(u16, 16)) | @as(u32, tsc_start[2]);
+  time_buf_u32[2] = (@as(u32, tsc_end[2]) << @as(u16, 16)) | @as(u32, tsc_end[1]);
+}

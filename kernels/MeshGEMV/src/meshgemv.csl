@@ -1,0 +1,164 @@
+// MeshGEMV per-PE kernel: res[1, N] = X[1, M] @ W[M, N] on a P x P grid.
+//
+// Each PE (px, py) holds X_tile[Mt] (replicated along px) and W_tile[Mt, Nt],
+// accumulates X_tile @ W_tile in f32 via @fmachs, reduces along column px via
+// comm_pe.allreduce_and_zero, and (when OUT_F32 == 0) casts res_f32 to @fp16()
+// once outside the timed loop.
+
+param memcpy_params;
+param comm_params;
+
+param P: i16;
+param Mt: i16;
+param Nt: i16;
+param OUT_F32: u16;
+
+const T: type = @fp16();
+const UNROLL_M: bool = (Mt <= 16);
+const MAP_STEPS: i16 = Mt / 4;
+const TAIL_START: i16 = MAP_STEPS * 4;
+
+comptime {
+  @comptime_assert(P >= 1, "P must be positive");
+  @comptime_assert(Mt >= 1 and Nt >= 1, "Mt and Nt must be positive");
+  @comptime_assert(Nt <= 32766, "Nt must fit in a finite DSD extent");
+  @comptime_assert(@as(i32, Mt) * @as(i32, Nt) <= 24576,
+                   "W_tile exceeds per-PE SRAM capacity");
+  @comptime_assert(OUT_F32 == 0 or OUT_F32 == 1, "OUT_F32 must be 0 or 1");
+}
+
+var X_tile: [Mt]T align(16) = @zeros([Mt]T);
+var W_tile: [Mt * Nt]T align(16) = @zeros([Mt * Nt]T);
+var acc_f32: [Nt]f32 align(16) = @zeros([Nt]f32);
+var res_f32: [Nt]f32 align(16) = @zeros([Nt]f32);
+const OutBuf = if (OUT_F32 != 0) [1]T else [Nt]T;
+var res_out: OutBuf align(16) = @zeros(OutBuf);
+
+var ptr_X: [*]T = &X_tile;
+var ptr_W: [*]T = &W_tile;
+var ptr_res_f32: [*]f32 = &res_f32;
+var ptr_res_16: [*]T = &res_out;
+
+const sys_mod = @import_module("<memcpy/memcpy>", memcpy_params);
+const timing = @import_module("timing.csl");
+var ptr_time_memcpy: [*]u32 = &timing.time_buf_u32;
+
+const comm_mod = @import_module("comm_lib/comm_pe.csl", .{
+  .Nt = Nt,
+  .HAS_BCAST = comm_params.HAS_BCAST,
+  .IS_ROOT = comm_params.IS_ROOT,
+  .FAN_IN = comm_params.FAN_IN,
+  .IN_C = comm_params.IN_C,
+  .OUT_C = comm_params.OUT_C,
+  .BC_C = comm_params.BC_C,
+});
+
+// DSR 0 belongs to memcpy; DSR 1 is left free for compiler-managed operands.
+const acc_d = @get_dsr(dsr_dest, 2);
+const acc_a = @get_dsr(dsr_src0, 2);
+const acc_s1 = @get_dsr(dsr_src1, 2);
+
+const res_d = @get_dsr(dsr_dest, 3);
+const res_s1 = @get_dsr(dsr_src1, 3);
+
+const w_s1 = @get_dsr(dsr_src1, 5);
+const x_s0 = @get_dsr(dsr_src1, 6);
+const x_s1 = @get_dsr(dsr_src1, 7);
+
+const acc_dsd = @get_dsd(mem1d_dsd, .{ .tensor_access = |i|{Nt} -> acc_f32[i] });
+const res_f32_dsd = @get_dsd(mem1d_dsd, .{ .tensor_access = |i|{Nt} -> res_f32[i] });
+const w_row0_dsd = @get_dsd(mem1d_dsd, .{ .tensor_access = |i|{Nt} -> W_tile[i] });
+
+inline fn lo_fp16(pair: u32) T {
+  return @bitcast(T, @as(u16, pair));
+}
+
+inline fn hi_fp16(pair: u32) T {
+  return @bitcast(T, @as(u16, pair >> @as(u16, 16)));
+}
+
+fn map_4_step(p0: u32, p1: u32) void {
+  @fmachs(acc_d, acc_a, w_s1, lo_fp16(p0));
+  @fmachs(acc_d, acc_a, w_s1, hi_fp16(p0));
+  @fmachs(acc_d, acc_a, w_s1, lo_fp16(p1));
+  @fmachs(acc_d, acc_a, w_s1, hi_fp16(p1));
+}
+
+inline fn run_iter() void {
+  @load_to_dsr(w_s1, w_row0_dsd, .{ .save_address = true });
+  if (UNROLL_M) {
+    inline for (@range(i16, Mt)) |k| {
+      @fmachs(acc_d, acc_a, w_s1, X_tile[k]);
+    }
+  } else {
+    // mem1d_dsd .offset is in 16-bit words; .stride is in u32 callback elements.
+    const x_pair0_dsd = @get_dsd(mem1d_dsd, .{
+      .base_address = &X_tile,
+      .extent = @as(u16, MAP_STEPS),
+      .stride = @as(i8, 2),
+      .offset = @as(i16, 0),
+    });
+    const x_pair1_dsd = @get_dsd(mem1d_dsd, .{
+      .base_address = &X_tile,
+      .extent = @as(u16, MAP_STEPS),
+      .stride = @as(i8, 2),
+      .offset = @as(i16, 2),
+    });
+    @load_to_dsr(x_s0, x_pair0_dsd, .{ .single_step = true });
+    @load_to_dsr(x_s1, x_pair1_dsd, .{ .single_step = true });
+    @map(map_4_step, x_s0, x_s1);
+    if (TAIL_START < Mt) {
+      inline for (@range(i16, TAIL_START, Mt, 1)) |k| {
+        @fmachs(acc_d, acc_a, w_s1, X_tile[k]);
+      }
+    }
+  }
+  comm_mod.allreduce_and_zero(acc_d, acc_s1, res_d, res_s1);
+}
+
+fn init_task() void {
+  timing.enable();
+  sys_mod.unblock_cmd_stream();
+}
+
+fn meshgemv_host(warmup: i16, repeat: i16) void {
+  comm_mod.load_dsrs();
+  @load_to_dsr(acc_d, acc_dsd, .{ .save_address = false });
+  @load_to_dsr(acc_a, acc_dsd, .{ .save_address = false });
+  @load_to_dsr(acc_s1, acc_dsd, .{ .save_address = false });
+  @load_to_dsr(res_d, res_f32_dsd, .{ .save_address = false });
+  @load_to_dsr(res_s1, res_f32_dsd, .{ .save_address = false });
+  @fmovs(acc_d, 0.0);
+
+  var i: i16 = 0;
+  while (i < warmup) : (i += 1) {
+    run_iter();
+  }
+  timing.tic();
+  i = 0;
+  while (i < repeat) : (i += 1) {
+    run_iter();
+  }
+  timing.toc();
+  timing.pack();
+
+  if (OUT_F32 == 0) {
+    const res_out_dsd = @get_dsd(mem1d_dsd, .{ .tensor_access = |i|{Nt} -> res_out[i] });
+    @fs2h(res_out_dsd, res_f32_dsd);
+  }
+  sys_mod.unblock_cmd_stream();
+}
+
+comptime {
+  @export_symbol(ptr_X, "X");
+  @export_symbol(ptr_W, "W");
+  if (OUT_F32 != 0) {
+    @export_symbol(ptr_res_f32, "res");
+  } else {
+    @export_symbol(ptr_res_16, "res");
+  }
+  @export_symbol(ptr_time_memcpy, "time_memcpy");
+
+  @export_symbol(init_task);
+  @export_symbol(meshgemv_host);
+}
