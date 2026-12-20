@@ -1,131 +1,119 @@
-# WaferLLM: Large Language Model Inference at Wafer Scale
+# WaferLLM
 
-[![arXiv](https://img.shields.io/badge/arXiv-2502.04563-b31b1b.svg)](https://arxiv.org/abs/2502.04563)
+[![License](https://img.shields.io/badge/License-Apache_2.0-blue.svg)](./LICENSE)
+[![Platform](https://img.shields.io/badge/Platform-Cerebras_WSE--3_%7C_SDK_2.10.0-informational.svg)](https://www.cerebras.ai/developers/sdk-request)
+[![Website](https://img.shields.io/badge/Chrono_Foundry-chronofoundry.ai-black.svg)](https://chronofoundry.ai)
 
-**Authors:** Congjie He, Yeqi Huang, and Pei Mu, *University of Edinburgh;* Ziming Miao, Jilong Xue, Lingxiao Ma, and Fan Yang, *Microsoft Research;* Luo Mai, *University of Edinburgh*
+WaferLLM is an open-source suite of wafer-scale kernels and LLM inference reference implementations for Cerebras WSE-3 (Cerebras SDK 2.10.0), maintained by [Chrono Foundry](https://chronofoundry.ai).
 
-**OSDI 2025**
+## Modules
 
-Emerging AI accelerators increasingly adopt wafer-scale manufacturing technologies, integrating hundreds of thousands of AI cores in a mesh architecture with large distributed on-chip memory (tens of GB in total) and ultra-high on-chip memory bandwidth (tens of PB/s). However, current LLM inference systems, optimized for shared memory architectures like GPUs, fail to exploit these accelerators fully.
+| Module | Description | Status | Guide |
+|---|---|---|---|
+| `kernels/MeshGEMM` | Matrix multiplication (`C = X * W`) on a `P x P` PE grid using a folded 2-hop ring | Optimized | [README](kernels/MeshGEMM/README.md) |
+| `kernels/MeshGEMV` | Matrix-vector multiplication (`res = X * W`) using a skewed binomial-tree column allreduce | Optimized | [README](kernels/MeshGEMV/README.md) |
+| `kernels/SUMMA` | Matrix multiplication (`C = X * W`) using alternating 1D row and column broadcasts | Optimized | [README](kernels/SUMMA/README.md) |
+| `Prefill` | End-to-end transformer prefill prototype migrated to WSE-3 | Under optimization | [README](Prefill/README.md) |
+| `Decode` | End-to-end transformer decode prototype migrated to WSE-3 | Under optimization | [README](Decode/README.md) |
 
-We introduce WaferLLM, the first wafer-scale LLM inference system. WaferLLM is guided by a novel PLMR model (pronounced as "Plummer") that captures the unique hardware characteristics of wafer-scale architectures. Leveraging this model, WaferLLM pioneers wafer-scale LLM parallelism, optimizing the utilization of hundreds of thousands of on-chip cores. It also introduces MeshGEMM and MeshGEMV, the first GEMM and GEMV implementations designed to scale effectively on wafer-scale accelerators.
+The three kernels under `kernels/` are optimized reference implementations for WSE-3, and each kernel README reports measured performance at `P = 256` (`4096` scale). For higher-performance production implementations, see [Production and enterprise solutions](#production-and-enterprise-solutions). `Prefill` and `Decode` are currently undergoing WSE-3 optimization.
 
-Evaluations show that WaferLLM achieves up to 200× higher accelerator utilization than state-of-the-art methods. Leveraging a wafer-scale accelerator (Cerebras WSE2), WaferLLM delivers GEMV operations 606× faster and 16× more energy-efficient than on an NVIDIA A100 GPU. For full LLM inference, WaferLLM achieves 10-20× speedups over A100 GPU clusters running SGLang and vLLM. These advantages are expected to grow as wafer-scale AI models, software, and hardware continue to mature.
+## Quick start
 
-## Prerequisites
+Requirements: [Cerebras SDK 2.10.0](https://www.cerebras.ai/developers/sdk-request), Python 3.8+, and a Cerebras WSE-3 system or the SDK simulator (32 GB+ host RAM recommended). The original OSDI '25 evaluation ran on WSE-2 and SDK 1.x; this codebase targets WSE-3 and SDK 2.10.0.
 
-You will need Cerebras SDK to reproduce our results.
+Each kernel under `kernels/` is self-contained with `run_sim.sh`, `run_device.sh`, and `benchmark.sh`. For example, with `MeshGEMM`:
 
-- **Download link:** https://www.cerebras.ai/developers/sdk-request
-- **SDK Version:** This code is developed and tested on **Cerebras SDK 2.10.0** (WSE-3 only).
-
-### System Requirements
-
-- Access to a Cerebras WSE-3 system, or the Cerebras SDK 2.10.0 simulator for local development
-- Python 3.8 or higher
-- Sufficient memory for running simulations (32GB+ recommended for simulator)
-
-> **Note:** This repository targets **WSE-3 with Cerebras SDK 2.10.0 only**. The original
-> OSDI'25 results were measured on WSE-2 / SDK 1.x; that evaluation is described below and is
-> preserved for reference, but the code here has been migrated to WSE-3 / 2.10.0.
-
-## How to Use This Library
-
-### Project Structure
-
-Each kernel and end-to-end module follows a consistent code structure:
-
-```
-.
-├── clean.sh                       # Remove all build/run artifacts (repo-wide, including kernels/)
-├── kernels/
-│   └── <kernel_name>/             # Self-contained MeshGEMM, MeshGEMV, SUMMA
-│       ├── compile.py             # Unified compile entry: --mode sim|device (stdlib only)
-│       ├── host_common.py         # Kernel-local NumPy tiling, timing, and oracle helpers
-│       ├── launch.py              # Unified host driver (simulator and WSE-3 worker, cs_python)
-│       ├── launch_device.py       # WSE-3 launcher via SdkLauncher (stdlib only)
-│       ├── run_sim.sh             # Compile + run on the simulator
-│       ├── run_device.sh          # Compile + run on a real WSE-3
-│       ├── benchmark.sh           # Standard device run (8B-4K-256 scale)
-│       └── src/
-│           ├── comm_lib/          # Communication topology / primitives (bcast_1d.csl for SUMMA)
-│           ├── gemm_tile.csl      # GEMM microkernel (MeshGEMM and SUMMA)
-│           ├── layout.csl         # PE grid + color/route configuration
-│           ├── timing.csl         # Per-PE 48-bit TSC helper
-│           └── <kernel>.csl       # Kernel implementation
-├── <module_name>/                 # Decode, Prefill
-│   ├── compile.py                 # Unified compile entry: --mode sim|device
-│   ├── launch_sim.py              # Host driver on the simulator (cs_python)
-│   ├── launch_device.py           # Host driver on WSE-3 (appliance python)
-│   ├── run_sim.sh                 # Compile + run on the simulator
-│   ├── run_device.sh              # Compile + run on a real WSE-3
-│   ├── benchmark.sh               # Standard device run (8B-4K-256 scale)
-│   ├── model_config/              # JSON configs
-│   └── src/
-│       ├── comm_lib/              # Communication library
-│       ├── layout.csl             # PE grid + color/route configuration
-│       └── <module>.csl           # Module implementation
+```bash
+cd kernels/MeshGEMM
+./run_sim.sh 4 64 64 64             # Small-grid correctness check on the simulator
+./run_device.sh 256 4096 4096 4096  # Run on WSE-3
+./benchmark.sh                      # Standard 4096^3 WSE-3 benchmark
 ```
 
-Build/run artifacts (`out_<cfg>/`, `compile_out/`, `log/`) are created on demand by the
-scripts and are git-ignored; run `./clean.sh` from the repo root to remove them all.
+See each module's README in the table above for parameters, constraints, and WSE-3 measurements. Build and run artifacts (`out_<cfg>/`, `compile_out/`, `log/`) are created inside each module directory and are git-ignored.
 
-### Quick Start
+## Production and enterprise solutions
 
-We provide two main execution scripts for each module:
+This repository provides open-source reference implementations for wafer-scale inference. For production workloads, [Chrono Foundry](https://chronofoundry.ai) develops commercial wafer-scale inference systems with deeper optimizations and broader scaling that achieve significantly higher throughput and lower latency, up to an order of magnitude depending on the workload. Visit [chronofoundry.ai](https://chronofoundry.ai) for production deployment, evaluation, or partnership inquiries.
 
-1. **`run_sim.sh`** - Compile and run on the Cerebras SDK 2.10.0 simulator (use small configs)
-2. **`run_device.sh`** - Compile and run on actual Cerebras WSE-3 hardware
+## Research and publications
 
-### Module-Specific Parameters
+WaferLLM is maintained by a systems and architecture team working across wafer-scale kernels, compilers, runtimes, and routing. Below are our peer-reviewed papers in this area:
 
-Each module has specific parameters that can be configured. Please refer to the individual README files in each module directory:
+| Paper | Venue | Summary | Link |
+|---|---|---|---|
+| **WaferLLM** | OSDI '25 | Introduces a wafer-scale LLM inference system guided by the PLMR hardware model, combining wafer-scale parallelism with mesh-native `MeshGEMM` and `MeshGEMV` primitives across hundreds of thousands of on-chip cores. | [arXiv](https://arxiv.org/abs/2502.04563) |
+| **MeshRT** | SOSP '26 | Achieves low latency and high throughput for dynamic LLM inference (batching and MoE) on wafer-scale accelerators by compiling runtime dynamism into decentralized, asynchronous per-core schedules. | [arXiv](https://arxiv.org/abs/2611.08508) |
+| **Wavel** | SOSP '26 | Compiles workloads for wafer-scale accelerators using `MeshIR`, locality-preserving `CUT` and `TUNE` primitives, and physical cost-guided pruning to build executable placement, layout, and execution schedules. | [ACM DL](https://doi.org/10.1145/3830418.3843884) |
+| **DLR** | ASPLOS '27 | Introduces Defect-driven Locality-preserving Routing, decomposing a defective wafer mesh into defect-free submeshes linked by a virtual spanning tree to reach 100% healthy-PE utilization with minimal virtual-channel overhead. | [ACM DL](https://doi.org/10.1145/3845814.3850067) |
 
-- `kernels/MeshGEMV/README.md` - Matrix-vector multiplication parameters
-- `kernels/MeshGEMM/README.md` - Matrix-matrix multiplication parameters
-- `kernels/SUMMA/README.md` - SUMMA matrix-matrix multiplication parameters
-- `Prefill/README.md` - Prefill phase configuration
-- `Decode/README.md` - Decode phase configuration
-
-### Communication Library
-
-The `comm_lib` directory in each module contains our custom communication library optimized for wafer-scale architectures:
-
-- `comm_layout.csl` - Defines the communication topology and routing
-- `comm_pe.csl` - Implements the processing element communication primitives
-- `bcast_1d.csl` - Runtime 1D broadcast route helper (`kernels/SUMMA`)
-
-This library enables efficient data movement across the massive mesh of cores on the WSE-3.
-
-## Benchmarking
-
-To reproduce the performance results reported in our paper:
-
-1. Ensure you have access to a Cerebras WSE-3 system
-2. Run the `benchmark.sh` script in each module directory (standard 8B-4K-256 device config)
-3. Compare results with the baseline GPU implementations
-
-## Citation
-
-If you use WaferLLM in your research, please cite:
+<details>
+<summary>BibTeX citations</summary>
 
 ```bibtex
-@inproceedings{he2025waferlm,
-  title={WaferLLM: Large Language Model Inference at Wafer Scale},
-  author={He, Congjie and Huang, Yeqi and Mu, Pei and Miao, Ziming and Xue, Jilong and Ma, Lingxiao and Yang, Fan and Mai, Luo},
-  booktitle={19th USENIX Symposium on Operating Systems Design and Implementation (OSDI 25)},
-  year={2025},
-  organization={USENIX Association}
+@inproceedings{he2025waferllm,
+  author    = {He, Congjie and Huang, Yeqi and Mu, Pei and Miao, Ziming and Xue, Jilong and Ma, Lingxiao and Yang, Fan and Mai, Luo},
+  title     = {{WaferLLM}: Large Language Model Inference at Wafer Scale},
+  booktitle = {19th USENIX Symposium on Operating Systems Design and Implementation (OSDI 25)},
+  pages     = {257--273},
+  year      = {2025},
+  month     = jul,
+  address   = {Boston, MA},
+  isbn      = {978-1-939133-47-2},
+  publisher = {USENIX Association},
+  url       = {https://www.usenix.org/conference/osdi25/presentation/he}
+}
+
+@inproceedings{he2026meshrt,
+  author    = {He, Congjie and Xu, Le and Lu, Zhan and Huang, Yeqi and Xiao, Haocheng and Deng, Cheng and Ma, Lingxiao and Miao, Ziming and Yang, Fan and Mai, Luo},
+  title     = {{MeshRT}: Compile-Time Governed Wafer-Scale Runtime for Low-Latency High-Throughput Inference},
+  booktitle = {Proceedings of the ACM SIGOPS 32nd Symposium on Operating Systems Principles},
+  series    = {SOSP '26},
+  pages     = {1122--1138},
+  year      = {2026},
+  publisher = {ACM},
+  address   = {New York, NY, USA},
+  doi       = {10.1145/3830418.3843856},
+  url       = {https://doi.org/10.1145/3830418.3843856}
+}
+
+@inproceedings{huang2026wavel,
+  author    = {Huang, Yeqi and He, Congjie and Xiao, Haocheng and Ye, Yanwei and Wang, Yi-Chieh and Song, Boyao and Deng, Yangshen and Miao, Ziming and Ma, Lingxiao and Yang, Fan and Mai, Luo},
+  title     = {{Wavel}: A Fast and Efficient Compilation System for Wafer-Scale Accelerators},
+  booktitle = {Proceedings of the ACM SIGOPS 32nd Symposium on Operating Systems Principles},
+  series    = {SOSP '26},
+  pages     = {1107--1121},
+  year      = {2026},
+  publisher = {ACM},
+  address   = {New York, NY, USA},
+  doi       = {10.1145/3830418.3843884},
+  url       = {https://doi.org/10.1145/3830418.3843884}
+}
+
+@inproceedings{wang2027dlr,
+  author    = {Wang, Yi-Chieh and He, Congjie and Xiao, Haocheng and Grot, Boris and Mai, Luo},
+  title     = {{DLR}: Efficient Defect-Tolerant Routing at Wafer Scale},
+  booktitle = {Proceedings of the 32nd ACM International Conference on Architectural Support for Programming Languages and Operating Systems, Volume 1},
+  series    = {ASPLOS '27},
+  pages     = {253--267},
+  year      = {2027},
+  publisher = {ACM},
+  address   = {New York, NY, USA},
+  doi       = {10.1145/3845814.3850067},
+  url       = {https://doi.org/10.1145/3845814.3850067}
 }
 ```
 
+</details>
+
 ## License
 
-This project is licensed under the Apache License 2.0 - see the [LICENSE](./LICENSE) file for details.
+This project is licensed under the Apache License 2.0. See [LICENSE](./LICENSE) for details.
 
 ## Contact
 
-For questions and support, please open an issue on GitHub or contact the authors directly.
+For bug reports and technical questions, please [open an issue on GitHub](https://github.com/chrono-foundry/WaferLLM/issues). For commercial or partnership inquiries, visit [chronofoundry.ai](https://chronofoundry.ai).
 
 ## Acknowledgments
 
