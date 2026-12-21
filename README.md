@@ -114,7 +114,3 @@ This project is licensed under the Apache License 2.0. See [LICENSE](./LICENSE) 
 ## Contact
 
 For bug reports and technical questions, please [open an issue on GitHub](https://github.com/chrono-foundry/WaferLLM/issues). For commercial or partnership inquiries, visit [chronofoundry.ai](https://chronofoundry.ai).
-
-## Acknowledgments
-
-This work is made possible through funding, hardware, and technical support from the University of Edinburgh, the Edinburgh International Data Facility (EIDF), the Edinburgh Parallel Computing Centre (EPCC), and the Cerebras teams.
